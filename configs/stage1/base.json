@@ -1,0 +1,83 @@
+{
+  "model": {
+    "future_state_tokens": 2,
+    "state_tokens": 2,
+    "expert_hidden_dim": 1024,
+    "action_expert_mlp_ratio": 4.0,
+    "gradient_checkpointing": true,
+    "flux_params": {
+      "in_channels": 128,
+      "context_in_dim": 7680,
+      "hidden_size": 3072,
+      "num_heads": 24,
+      "depth": 5,
+      "depth_single_blocks": 20,
+      "axes_dim": [
+        32,
+        32,
+        32,
+        32
+      ],
+      "theta": 2000,
+      "mlp_ratio": 3.0,
+      "use_guidance_embed": false
+    }
+  },
+  "action_flow": {
+    "training": {
+      "mode": "shifted_uniform",
+      "weighting": "bell",
+      "shift": 5.0
+    },
+    "inference": {
+      "shift": 5.0,
+      "steps": 10,
+      "refine_last_steps": 1
+    },
+    "num_train_timesteps": 1000
+  },
+  "video_flow": {
+    "training": {
+      "mode": "shifted_uniform",
+      "weighting": "bell",
+      "shift": 5.0
+    },
+    "inference": {
+      "shift": 5.0,
+      "steps": 10,
+      "refine_last_steps": 1
+    },
+    "num_train_timesteps": 1000
+  },
+  "optimization": {
+    "gpus": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "lr": 0.0001,
+    "robot_lr": 0.0001,
+    "weight_decay": 0.01,
+    "min_lr_ratio": 0.01,
+    "max_grad_norm": 1.0,
+    "checkpoint_interval": 1000,
+    "seed": 42,
+    "log_interval": 10,
+    "log_with": null,
+    "tracker_entity": null
+  },
+  "schema_version": 2,
+  "objectives": {
+    "td": {
+      "mode": "off"
+    },
+    "reward": {
+      "mode": "off"
+    }
+  }
+}

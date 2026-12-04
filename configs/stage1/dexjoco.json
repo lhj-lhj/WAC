@@ -1,0 +1,65 @@
+{
+  "extends": "base.json",
+  "paths": {
+    "dataset": "../../data/dexjoco/expert",
+    "cache": "../../data/dexjoco/expert_cache",
+    "output": "../../runs/dexjoco/stage1",
+    "flux_checkpoint": "../../weights/FLUX.2-klein-base-4B",
+    "ae_checkpoint": "../../weights/ae.safetensors"
+  },
+  "data": {
+    "fps": 30,
+    "action_dim": 44,
+    "chunk_horizon": 16,
+    "dataset_profile": "dexjoco_mixed8",
+    "state_dim": 46,
+    "image_profile": "dexjoco_mixed_rgb3",
+    "latent_grid_height": 48,
+    "latent_grid_width": 16,
+    "terminal_fraction": 0.02,
+    "context_tokens": 76
+  },
+  "action_flow": {
+    "inference": {
+      "shift": 5.0
+    }
+  },
+  "optimization": {
+    "microbatch": 32,
+    "global_batch": 256,
+    "num_workers": 4,
+    "max_steps": 10000,
+    "warmup_steps": 1000,
+    "checkpoint_total_limit": 2,
+    "tracker_project": "WAC",
+    "backbone_freeze_steps": 0,
+    "run_name": "dexjoco-stage1"
+  },
+  "objectives": {
+    "loss_weights": {
+      "image_loss": 0.5,
+      "action_loss": 1.0,
+      "future_state_loss": 0.4,
+      "reward_loss": 0.1,
+      "cont_loss": 0.1,
+      "value_loss": 0.1,
+      "q_loss": 0.1
+    },
+    "cont_balance_alpha": 0.5,
+    "td": {
+      "mode": "reward_bootstrap",
+      "discount_per_pair": 0.99
+    },
+    "reward": {
+      "mode": "linear_mse",
+      "aggregation": "frame",
+      "smoothing": {
+        "kind": "pre_success_gaussian",
+        "sigma_frames": 16.0,
+        "window_frames": 48,
+        "normalization": "episode_sum_one"
+      },
+      "balance_alpha": 0.5
+    }
+  }
+}
