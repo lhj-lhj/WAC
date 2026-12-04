@@ -31,10 +31,10 @@ Inputs use the WAC prepared format. For the exact fields and shapes, the readers
 |---|---|---:|---:|---:|
 | RoboTwin Stage1 | Expert demonstrations, 50 tasks | 8 × 48 | 384 | 30,000 |
 | DexJoCo Stage1 | Expert demonstrations, 8 tasks | 8 × 32 | 256 | 10,000 |
-| RoboTwin Stage2 | Expert and policy rollout pairs | 8 × 32 | 256 | 10,000 |
+| RoboTwin Stage2 | Expert and policy rollout pairs | 8 × 48 | 384 | 10,000 |
 | DexJoCo Stage2 | Expert and policy rollout pairs | 8 × 32 | 256 | 10,000 |
 
-All four presets use one forward/backward batch per optimizer update on each rank. The retained Stage1 presets use a 16-control action chunk, world horizon and execution horizon. Stage2 samples 3 expert and 13 rollout pairs per GPU. It uses image, future-state, reward, continuation and value losses, with zero action imitation weight. The V target accumulates discounted reward over the recorded interval and bootstraps from the paired successor except at successful termination. The action encoder and action head are frozen during this adaptation.
+All four presets use one forward/backward batch per optimizer update on each rank. The retained Stage1 presets use a 16-control action chunk, world horizon and execution horizon. Each Stage2 update uses 36 expert and 156 rollout pairs for RoboTwin, or 24 expert and 104 rollout pairs for DexJoCo. Each pair contains an anchor and its successor. Stage2 uses image, future-state, reward, continuation and value losses, with zero action imitation weight. The V target accumulates discounted reward over the recorded interval and bootstraps from the paired successor except at successful termination. The action encoder and action head are frozen during this adaptation.
 
 ```bash
 # Stage1

@@ -187,6 +187,36 @@ class SamplerTests(unittest.TestCase):
             self.assertGreaterEqual(int((ids == 99999).sum()), 1)
             self.assertGreaterEqual(int((ids == 199999).sum()), 5)
 
+    def test_robotwin_stage2_384_quota_and_resume(self):
+        from pathlib import Path
+        from wac.config.adaptation import load_config
+
+        config = load_config(Path(__file__).resolve().parents[1] / 'configs/stage2/robotwin.json')
+        opt = config.optimization
+        ranks = len(opt.gpus)
+        self.assertEqual((ranks, opt.microbatch, opt.global_batch, opt.accumulation), (8, 48, 384, 1))
+        source = WorldValueTransitions(EpisodeSource([80]), EpisodeSource([80], [True]),
+                                       gamma_step=.99, reward_smoothing=SMOOTHING)
+        samplers = [WorldValuePairedFrames(source, rank=r, world_size=ranks,
+                                           terminal_fraction=config.data.terminal_fraction) for r in range(ranks)]
+        expert_totals = [0] * ranks
+        for _ in range(ranks):
+            counts = []
+            for rank, sampler in enumerate(samplers):
+                saved = sampler.state_dict()
+                ids = sampler.sample_indices(opt.microbatch // 2)
+                sampler.load_state_dict(saved)
+                batch = sampler.sample(opt.microbatch)
+                self.assertTrue(torch.equal(batch['frame_index'][::2], ids % 80))
+                self.assertEqual(batch['td_anchor'].tolist(), [True, False] * 24)
+                sources = batch['source_id']
+                self.assertTrue(torch.equal(sources[::2], sources[1::2]))
+                expert = int((sources[::2] == 0).sum())
+                counts.append(expert)
+                expert_totals[rank] += expert
+            self.assertEqual(sorted(counts), [4] * 4 + [5] * 4)
+        self.assertEqual(expert_totals, [36] * ranks)
+
 
 class WorldValueOnlyTests(unittest.TestCase):
     def test_discounted_reward_matches_the_definition(self):

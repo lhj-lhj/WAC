@@ -25,8 +25,7 @@ from wac.config.pretrain import TrainConfig
 LOSSES = ("action_loss", "image_loss", "future_state_loss", "reward_loss", "cont_loss", "value_loss")
 DEFAULT_LOSS_WEIGHTS = dict(action_loss=1., image_loss=.5, future_state_loss=.4, reward_loss=.1, cont_loss=.1,
                             value_loss=.1)
-# World/value-only adaptation draws a fixed 3 expert + 13 rollout pairs on each of 8 ranks.
-WORLD_VALUE_RANKS, WORLD_VALUE_LOCAL_ROWS = 8, 32
+WORLD_VALUE_RANKS = 8
 
 
 @dataclass(frozen=True)
@@ -129,9 +128,10 @@ class AdaptationConfig:
                 raise ValueError("world_value_only discounts per control step: set gamma_step, not td_gamma")
             if weights["action_loss"] != 0 or obj.reward_head_init != "preserve":
                 raise ValueError("world_value_only has no action loss and preserves the reward readout")
-            if len(o.gpus) != WORLD_VALUE_RANKS or o.microbatch * o.accumulation != WORLD_VALUE_LOCAL_ROWS:
+            allowed_rows = (32, 48) if robotwin else (32,)
+            if len(o.gpus) != WORLD_VALUE_RANKS or o.microbatch * o.accumulation not in allowed_rows:
                 raise ValueError(f"world_value_only is sampled for {WORLD_VALUE_RANKS} GPUs x "
-                                 f"{WORLD_VALUE_LOCAL_ROWS} rows per optimizer step")
+                                 f"{' or '.join(map(str, allowed_rows))} rows per optimizer step")
         elif obj.gamma_step is not None or (obj.td_gamma is not None and not 0 < obj.td_gamma <= 1):
             raise ValueError("Frame-reward adaptation discounts per chunk: set td_gamma in (0, 1], not gamma_step")
         if o.microbatch % 2 or (o.microbatch * o.accumulation) % 4:

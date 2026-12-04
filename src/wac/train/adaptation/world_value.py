@@ -59,23 +59,32 @@ class WorldValueTransitions(RealTransitions):
 
 
 class WorldValuePairedFrames(PairedFrames):
-    """Fixed 3 expert + 13 eval pairs per rank: 48 / 208 physical rows of a global 256.
-
-    The six forced successful-terminal anchors per global batch are kept and allocated
-    1 expert / 5 eval. Only terminal ownership rotates across ranks, as in
-    :class:`PairedFrames`; the source counts never rotate. RNG and draw count are
-    checkpointed.
-    """
+    """3/16 expert pairs globally, rotating indivisible per-rank quotas across updates."""
 
     def sample_indices(self, count):
-        if count != 16 or self.world_size != 8:
-            raise ValueError('This admitted profile requires 8 ranks x 16 pairs')
+        if count not in (16, 24) or self.world_size != 8:
+            raise ValueError('Expected 8 ranks with 16 or 24 pairs per rank')
         expert_length, eval_length = self.dataset.source_lengths
+        total_pairs = self.world_size * count
+        expert_pairs = total_pairs * 3 // 16
+        # The published 256-row sampler reserved six anchors whenever terminal sampling was on.
+        # For 384 rows, PairedFrames already expresses the configured fraction in anchor units.
+        terminal_pairs = (6 * bool(self.terminal_fraction) if count == 16
+                          else math.ceil(total_pairs * self.terminal_fraction))
+        expert_terminals = (terminal_pairs * 3 + 8) // 16
+        # At 384 rows, four GPUs draw five expert pairs, and the other four draw four.
+        # Give the first rollout remainder to the complementary ranks. For 256 rows,
+        # keep the original one-rank offset for rollout terminal draws.
+        eval_offset = expert_pairs % self.world_size or 1
         pieces = []
-        for source, length, offset, local_count, forced_global in ((0, expert_length, 0, 3, 1),
-                                                                   (1, eval_length, expert_length, 13, 5)):
-            owner = (self.rank - self.draws - source) % self.world_size
-            forced = int(owner < forced_global) if self.terminal_fraction else 0
+        sources = (
+            (expert_length, 0, expert_pairs, expert_terminals, 0),
+            (eval_length, expert_length, total_pairs - expert_pairs, terminal_pairs - expert_terminals, eval_offset),
+        )
+        for source, (length, offset, global_count, terminals_needed, first_rank) in enumerate(sources):
+            owner = (self.rank - self.draws - first_rank) % self.world_size
+            local_count = global_count // self.world_size + int(owner < global_count % self.world_size)
+            forced = terminals_needed // self.world_size + int(owner < terminals_needed % self.world_size)
             ids = torch.randint(length, (local_count - forced,), generator=self.generator)
             if forced:
                 terminals = self.dataset.terminal_indices[source]

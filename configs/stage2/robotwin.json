@@ -42,8 +42,8 @@
       6,
       7
     ],
-    "microbatch": 32,
-    "global_batch": 256,
+    "microbatch": 48,
+    "global_batch": 384,
     "max_steps": 10000,
     "seed": 42,
     "checkpoint_interval": 1000,
