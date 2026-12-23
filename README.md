@@ -1,5 +1,7 @@
 # WAC · World–Actor–Critic
 
+**[Project website](https://lhj-lhj.github.io/DexWAC/) · [Paper](https://arxiv.org/abs/2611.32654) · [PDF](https://arxiv.org/pdf/2611.32654) · [BibTeX](#citation)**
+
 WAC trains an actor, a world model and a critic together on **RoboTwin** and **DexJoCo**. The actor proposes 30 controls. The robot executes the first 16, observes the scene and replans.
 
 | Mode | How WAC chooses an action | Checkpoints |
@@ -137,6 +139,20 @@ python -m pytest -q
 ```
 
 Both simulators use the same [policy interface](src/wac/inference/interface.py). To plug in an external policy, pass `--mode your_package.module:factory`.
+
+## Citation
+
+If you use WAC in your research, please cite our DexWAC paper.
+
+```bibtex
+@article{liu2026dexwac,
+  title={DexWAC: A Unified World--Actor--Critic Model for Dexterous Robot Manipulation},
+  author={Liu, Hongjia and Zhou, Dacheng and Fu, Minghao and Guo, Chuanjun and
+          Wang, Tianze and Liu, Qingtao and Wang, He and Yi, Li},
+  journal={arXiv preprint arXiv:2611.32654},
+  year={2026}
+}
+```
 
 ## Licensing
 
