@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 960 154" role="img" aria-labelledby="title">
+  <title id="title">DexWAC</title>
+  <defs>
+    <linearGradient id="background">
+      <stop stop-color="#102d45"/>
+      <stop offset=".48" stop-color="#0e192b"/>
+      <stop offset="1" stop-color="#261e42"/>
+    </linearGradient>
+    <pattern id="points" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="1" fill="#b6defd" opacity=".22"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white"/>
+      <stop offset=".29" stop-color="white" stop-opacity="0"/>
+      <stop offset=".71" stop-color="white" stop-opacity="0"/>
+      <stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <mask id="edges"><rect width="960" height="154" fill="url(#fade)"/></mask>
+    <clipPath id="frame"><rect width="960" height="154" rx="18"/></clipPath>
+    <g id="paths" fill="none" stroke-linecap="round" stroke-width="2">
+      <path stroke="#59bbff" d="M-5 124 C70 124 90 29 169 29 S235 77 293 77"/>
+      <path stroke="#3bd5b0" d="M-5 71 C62 11 116 122 176 96 S247 77 293 77"/>
+      <path stroke="#c296ff" d="M-5 29 C82 29 88 134 167 134 S244 77 293 77"/>
+    </g>
+    <g id="flow" transform="scale(.93 1)">
+      <use xlink:href="#paths" opacity=".55"/>
+      <use xlink:href="#paths" transform="translate(0 6)" stroke-dasharray=".5 7" opacity=".48"/>
+      <use xlink:href="#paths" transform="translate(0 -6)" stroke-dasharray=".5 7" opacity=".3"/>
+      <circle cx="169" cy="29" r="4.5" fill="#59bbff"/>
+      <circle cx="176" cy="96" r="4.5" fill="#3bd5b0"/>
+      <circle cx="167" cy="134" r="4.5" fill="#c296ff"/>
+      <circle cx="293" cy="77" r="10" fill="#9cdcfb" opacity=".16"/>
+      <circle cx="293" cy="77" r="4" fill="#d7eeff"/>
+    </g>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="960" height="154" fill="url(#background)"/>
+    <rect width="960" height="154" fill="url(#points)" mask="url(#edges)"/>
+    <use xlink:href="#flow"/>
+    <use xlink:href="#flow" transform="rotate(180 480 77)"/>
+  </g>
+  <text x="480" y="105" text-anchor="middle" font-family="Inter, Helvetica Neue, Arial, sans-serif" font-size="78" font-weight="750" letter-spacing="-3" fill="#f5f8ff">Dex<tspan fill="#59bbff">W</tspan><tspan fill="#3bd5b0">A</tspan><tspan fill="#c296ff">C</tspan></text>
+</svg>

@@ -1,10 +1,18 @@
-# WAC · World–Actor–Critic
+<h1 align="center">
+  <img src="assets/dexwac.svg" width="100%" alt="DexWAC"><br>
+  A Unified World--Actor--Critic Model
+</h1>
 
-**[Project website](https://lhj-lhj.github.io/DexWAC/) · [Paper](https://arxiv.org/abs/2611.32654) · [PDF](https://arxiv.org/pdf/2611.32654) · [BibTeX](#citation)**
+<p align="center">
+  <a href="https://lhj-lhj.github.io/DexWAC/"><strong>Project Website</strong></a> &nbsp;·&nbsp;
+  <a href="https://arxiv.org/abs/2611.32654"><strong>Paper</strong></a> &nbsp;·&nbsp;
+  <a href="https://arxiv.org/pdf/2611.32654"><strong>PDF</strong></a> &nbsp;·&nbsp;
+  <a href="#citation"><strong>BibTeX</strong></a>
+</p>
 
-WAC trains an actor, a world model and a critic together on **RoboTwin** and **DexJoCo**. The actor proposes 30 controls. The robot executes the first 16, observes the scene and replans.
+**DexWAC** jointly trains a world model, an actor and a critic on **RoboTwin** and **DexJoCo**. At each decision, the actor proposes 30-step action sequences. The robot executes the first 16 steps of the selected sequence, observes the scene and replans.
 
-| Mode | How WAC chooses an action | Checkpoints |
+| Mode | How DexWAC selects a sequence | Checkpoints |
 | --- | --- | --- |
 | **Direct** | Execute the first proposal. | Stage 1 actor |
 | **WM planning** | Predict each proposal’s next image and state after 16 controls. Pick the proposal with the highest endpoint value **V**. | Stage 1 actor and, optionally, a Stage 2 world model |
@@ -34,7 +42,7 @@ weights/
 └── ae.safetensors
 ```
 
-For evaluation, install the simulator and its assets in the same environment as WAC. The `dexjoco` extra installs SciPy only.
+For evaluation, install the simulator and its assets in the same environment as DexWAC. The `dexjoco` extra installs SciPy only.
 
 | Benchmark | Simulator revision | Expert data layout under `$DEMOS` |
 | --- | --- | --- |
@@ -142,7 +150,7 @@ Both simulators use the same [policy interface](src/wac/inference/interface.py).
 
 ## Citation
 
-If you use WAC in your research, please cite our DexWAC paper.
+If you use DexWAC in your research, please cite our paper.
 
 ```bibtex
 @article{liu2026dexwac,
@@ -156,6 +164,6 @@ If you use WAC in your research, please cite our DexWAC paper.
 
 ## Licensing
 
-The [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) covers original WAC code and documentation. This source-available license excludes Anthropic and the other parties defined in Section 2. The exclusion also applies to redistributions and derivative works.
+The [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) covers original DexWAC code and documentation. This source-available license excludes Anthropic and the other parties defined in Section 2. The exclusion also applies to redistributions and derivative works.
 
 The bundled FLUX.2 code retains its [Apache 2.0 license](licenses/FLUX2-LICENSE). The ImageWAM portions of the flow scheduler and expert blocks retain their [MIT license](licenses/ImageWAM-LICENSE).

@@ -1,3 +1,4 @@
+include assets/dexwac.svg
 recursive-include configs *.json
 recursive-include scripts *.py
 recursive-include tests *.py
