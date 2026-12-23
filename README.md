@@ -1,6 +1,6 @@
 <h1 align="center">
   <img src="assets/dexwac.svg" width="100%" alt="DexWAC"><br>
-  A Unified World--Actor--Critic Model
+  A Unified World-Actor-Critic Model
 </h1>
 
 <p align="center">
