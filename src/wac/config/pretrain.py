@@ -9,17 +9,86 @@ and state only what differs. Top-level keys beginning with ``_`` are notes.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
 import json
 import math
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from wac.config.pretrain_modes import TemporalDifference, flow_config, flow_record, objective_fields, objective_record
 from wac.config.io import read_config, section
-from wac.dataloader.profiles import PROFILES, Profile
+from wac.dataloader import PROFILES, WORLD_HORIZON, Profile
 from wac.model.flow import FlowConfig
-from wac.model.runtime import InferenceSettings
+
+
+def _keys(obj, name, required, optional=()):
+    if not isinstance(obj, dict):
+        raise ValueError(f"{name} must be a JSON object")
+    missing = set(required) - obj.keys()
+    unknown = obj.keys() - set(required) - set(optional)
+    if missing or unknown:
+        raise ValueError(f"{name}: missing {sorted(missing)}, unknown {sorted(unknown)}")
+
+
+def _shift_key(mode, weighting):
+    if mode == "shifted_uniform":
+        return "shift"
+    if mode == "pi05_beta":
+        # The bell weight is normalized over a shifted grid, even under Beta time sampling.
+        return "weight_grid_shift" if weighting == "bell" else None
+    raise ValueError(f"Unknown flow training mode {mode!r}")
+
+
+def flow_config(obj, name):
+    _keys(obj, name, ("training", "inference", "num_train_timesteps"))
+    train, infer = obj["training"], obj["inference"]
+    if not isinstance(train, dict):
+        raise ValueError(f"{name}.training must be a JSON object")
+    key = _shift_key(train.get("mode"), train.get("weighting"))
+    _keys(train, f"{name}.training", ["mode", "weighting"] + ([key] if key else []))
+    _keys(infer, f"{name}.inference", ("steps", "shift"), ("refine_last_steps",))
+    return FlowConfig(training_time_sampling=train["mode"], training_loss_weighting=train["weighting"],
+                      train_shift=train[key] if key else 1., num_train_timesteps=obj["num_train_timesteps"],
+                      infer_shift=infer["shift"], num_inference_steps=infer["steps"],
+                      refine_last_steps=infer.get("refine_last_steps", 1))
+
+
+def flow_record(flow):
+    train = dict(mode=flow.training_time_sampling, weighting=flow.training_loss_weighting)
+    key = _shift_key(train["mode"], train["weighting"])
+    if key:
+        train[key] = flow.train_shift
+    return dict(training=train, inference=dict(steps=flow.num_inference_steps, shift=flow.infer_shift,
+                                               refine_last_steps=flow.refine_last_steps),
+                num_train_timesteps=flow.num_train_timesteps)
+
+
+@dataclass(frozen=True)
+class TemporalDifference:
+    mode: str
+    discount: float
+
+    def __post_init__(self):
+        if self.mode != "step_cost" or type(self.discount) not in (int, float) or not 0 < self.discount < 1:
+            raise ValueError("Expected step_cost with discount_per_step in (0, 1)")
+
+
+def objective_fields(obj):
+    _keys(obj, "objectives", ("loss_weights", "reward", "td"), ("cont_balance_alpha",))
+    td, reward = obj["td"], obj["reward"]
+    _keys(td, "objectives.td", ("mode", "discount_per_step"))
+    _keys(reward, "objectives.reward", ("mode", "aggregation", "smoothing", "balance_alpha"))
+    return dict(loss_weights=obj["loss_weights"], cont_balance_alpha=obj.get("cont_balance_alpha"),
+                td=TemporalDifference(td["mode"], td["discount_per_step"]),
+                reward_prediction_mode=reward["mode"], reward_aggregation=reward["aggregation"],
+                reward_smoothing=reward["smoothing"], reward_balance_alpha=reward["balance_alpha"])
+
+
+def objective_record(obj):
+    reward = dict(mode=obj.reward_prediction_mode, aggregation=obj.reward_aggregation,
+                  smoothing=obj.reward_smoothing, balance_alpha=obj.reward_balance_alpha)
+    td = dict(mode=obj.td.mode, discount_per_step=obj.td.discount)
+    return dict(loss_weights=obj.loss_weights, reward=reward, td=td, cont_balance_alpha=obj.cont_balance_alpha)
+
 
 LOSSES = ("image_loss", "action_loss", "future_state_loss", "reward_loss", "cont_loss")
 
@@ -48,10 +117,11 @@ class Data:
     execution_horizon: int | None = None     # defaults to chunk_horizon
     terminal_fraction: float = 0.0           # share of each global batch reserved for successful ends
     context_tokens: int | None = None        # crop certified right-padding of the language cache
+
     @property
     def horizons(self) -> tuple[int, int, int]:
-        return (self.chunk_horizon, self.world_horizon or self.chunk_horizon,
-                self.execution_horizon or self.chunk_horizon)
+        return (self.chunk_horizon, self.chunk_horizon if self.world_horizon is None else self.world_horizon,
+                self.chunk_horizon if self.execution_horizon is None else self.execution_horizon)
 
 
 @dataclass(frozen=True)
@@ -60,23 +130,14 @@ class Model:
     action_expert_mlp_ratio: float
     gradient_checkpointing: bool
     flux_params: dict[str, Any]
-    success_threshold: float | None = None
-    embodiments: tuple[str, ...] = ()
-    action_embodiment: bool = False
     state_tokens: int = 2
     future_state_tokens: int = 2
 
     def __post_init__(self) -> None:
         if type(self.state_tokens) is not int or self.state_tokens != 2:
             raise ValueError("Training requires two current-state tokens (arm, hand)")
-        if type(self.action_embodiment) is not bool or (self.action_embodiment and not self.embodiments):
-            raise ValueError("action_embodiment requires a boolean and a vocabulary when enabled")
         if type(self.future_state_tokens) is not int or self.future_state_tokens != 2:
             raise ValueError("Training requires two future-state tokens (arm, hand)")
-
-    @property
-    def inference(self) -> InferenceSettings:
-        return InferenceSettings(success_threshold=self.success_threshold)
 
 
 @dataclass(frozen=True)
@@ -113,17 +174,12 @@ class Optimization:
 @dataclass(frozen=True)
 class Objectives:
     loss_weights: dict[str, float]
-    reward_prediction_mode: str = "bce"      # bce on binary labels, or linear_mse on Gaussian targets
-    reward_smoothing: dict | None = None
-    reward_aggregation: str = "frame"
-    reward_balance_alpha: float | None = None
+    reward_prediction_mode: str
+    reward_smoothing: dict
+    reward_aggregation: str
+    reward_balance_alpha: float
+    td: TemporalDifference
     cont_balance_alpha: float | None = None
-    td: TemporalDifference = TemporalDifference("off")
-
-    @property
-    def paired_value_td(self) -> bool:
-        return self.td.mode != "off"
-
 
 
 @dataclass(frozen=True)
@@ -142,8 +198,6 @@ class TrainConfig:
 
     def __post_init__(self) -> None:
         d, o, obj = self.data, self.optimization, self.objectives
-        if self.model.embodiments:
-            raise ValueError("Simulation profiles have a fixed embodiment")
         if d.dataset_profile not in PROFILES:
             raise ValueError(f"Unknown dataset profile {d.dataset_profile!r}; available: {sorted(PROFILES)}")
         p = self.profile
@@ -172,34 +226,35 @@ class TrainConfig:
         if self.model.action_expert_mlp_ratio <= 0:
             raise ValueError("action_expert_mlp_ratio must be positive")
 
-        from wac.dataloader.rewards import stage1_reward_spec
-        stage1_reward_spec(asdict(obj))
-        for alpha in (obj.reward_balance_alpha, obj.cont_balance_alpha):
-            if alpha is not None and not 0 <= alpha <= 1:
-                raise ValueError("Balance alphas must be null or in [0, 1]")
-        if obj.td.mode == "step_cost" or self.model.success_threshold is not None:
-            raise ValueError("Unsupported target for cached simulation data")
-        expected = set(LOSSES) | ({"value_loss", "q_loss"} if obj.paired_value_td else set())
+        from wac.dataloader.rewards import validate_smoothing
+        if (obj.reward_prediction_mode != "linear_mse" or obj.reward_aggregation != "frame"
+                or validate_smoothing(obj.reward_smoothing) is None):
+            raise ValueError("Stage1 requires linear_mse on Gaussian frame rewards")
+        if type(obj.reward_balance_alpha) not in (float, int) or not 0 < obj.reward_balance_alpha < 1:
+            raise ValueError("Reward balance_alpha must be in (0, 1)")
+        if obj.cont_balance_alpha is not None and not 0 <= obj.cont_balance_alpha <= 1:
+            raise ValueError("cont_balance_alpha must be null or in [0, 1]")
+        expected = set(LOSSES) | {"value_loss", "q_loss"}
         if set(obj.loss_weights) != expected or any(not math.isfinite(w) or w < 0 for w in obj.loss_weights.values()):
             raise ValueError(f"loss_weights must give finite nonnegative values for exactly {sorted(expected)}")
-        if obj.paired_value_td and o.microbatch % 2:
+        if o.microbatch % 2:
             raise ValueError("Paired value TD needs an even microbatch")
-        if obj.paired_value_td and obj.loss_weights["q_loss"] > 0 and obj.loss_weights["value_loss"] <= 0:
-            raise ValueError("World Q requires a trained paired V for its bootstrap")
+        if obj.loss_weights["value_loss"] <= 0 or obj.loss_weights["reward_loss"] <= 0:
+            raise ValueError("Stage1 requires a trained reward head and paired V")
 
         if self.paths.dataset is None or self.paths.cache is None:
             raise ValueError("Set both paths.dataset and paths.cache")
-        if d.horizons != (16, 16, 16):
-            raise ValueError("Simulation datasets are cached and labelled for actor = world = execution = 16")
+        actor, world, execute = d.horizons
+        if actor < world or (world, execute) != (WORLD_HORIZON, WORLD_HORIZON):
+            raise ValueError("The actor must cover the 16 controls used for world prediction and execution")
         if d.dataset_profile == "dexjoco_mixed8" and d.terminal_fraction < .02:
             raise ValueError("DexJoCo needs >= 2% terminal samples for reward / continuation supervision")
-        if d.dataset_profile == "robotwin50" and not obj.paired_value_td:
-            raise ValueError("RoboTwin is read as paired expert rows")
+
 
 def parse_config(payload: dict) -> TrainConfig:
     version = payload.get("schema_version")
     if type(version) is not int or version != 2:
-        raise ValueError("New pretraining recipes require schema_version 2; old flat recipes are unsupported")
+        raise ValueError("Expected schema_version 2 for the pretraining recipe")
     payload = {key: value for key, value in payload.items() if key != "schema_version" and not key.startswith("_")}
     sections = {f.name: f.type for f in fields(TrainConfig)}
     if set(payload) != set(sections):
@@ -208,19 +263,10 @@ def parse_config(payload: dict) -> TrainConfig:
                    optimization=Optimization, objectives=Objectives)
     values = {name: dict(payload[name]) if isinstance(payload[name], dict) else payload[name] for name in classes}
     values["objectives"] = objective_fields(values["objectives"])
-    if isinstance(values["model"], dict) and "embodiments" in values["model"]:
-        names = values["model"]["embodiments"]
-        if not isinstance(names, (list, tuple)):
-            raise ValueError("model.embodiments must be an ordered list of names")
-        values["model"]["embodiments"] = tuple(names)
     if isinstance(values["paths"], dict):
         values["paths"] = {key: value if value is None else Path(value) for key, value in values["paths"].items()}
     if isinstance(values["optimization"], dict) and "gpus" in values["optimization"]:
         values["optimization"]["gpus"] = tuple(values["optimization"]["gpus"])
-    # Older simulation checkpoints serialize these unused fields as null.
-    for key in ("sources", "recipe", "online"):
-        if values["data"].get(key) is None:
-            values["data"].pop(key, None)
     return TrainConfig(**{name: flow_config(values[name], name) if cls is FlowConfig else section(values[name], name, cls)
                           for name, cls in classes.items()})
 
@@ -236,12 +282,6 @@ def dump_config(config: TrainConfig) -> dict:
     payload["objectives"] = objective_record(config.objectives)
     for name in ("action_flow", "video_flow"):
         payload[name] = flow_record(getattr(config, name))
-    if not config.model.action_embodiment:
-        del payload["model"]["action_embodiment"]
-    if not config.model.embodiments:
-        del payload["model"]["embodiments"]
-    if config.model.success_threshold is None:
-        del payload["model"]["success_threshold"]
     if config.paths.text_encoder is None:
         del payload["paths"]["text_encoder"]
     if not config.optimization.backbone_warmup_steps:

@@ -13,8 +13,8 @@ and the losses are profile independent:
 ``action``                  normalized action chunk ``[horizon, action_dim]`` starting at the current frame
 ``action_valid_mask``       ``[horizon]``: False for steps past the end of the episode
 ``state_dim_mask``, ``action_dim_mask``, ``image_token_mask``
-                            False for dimensions / camera tokens the embodiment does not have; the
-                            masked values are exactly zero (see :mod:`wac.model.padding`)
+                            False for dimensions / camera tokens absent from the task; the
+                            masked values are exactly zero (see :mod:`wac.model.layout`)
 ``reward_target``, ``cont`` ``[1]`` labels of the *current* observation (never of the future one)
 ``action_loss_mask``, ``cont_loss_mask``, ``is_play``
                             which losses the row takes part in
@@ -22,11 +22,11 @@ and the losses are profile independent:
                             scalars; ``episode_id`` is the position of the episode in the dataset
 ==========================  =========================================================================
 
-Reward transforms add ``reward_raw`` / ``reward_window`` / ``reward_frame_target``
+Reward smoothing preserves the binary label in ``reward_raw``
 (:mod:`wac.dataloader.rewards`) and paired datasets add the pair keys (:mod:`wac.dataloader.paired`).
 
 **Episode ends.** An episode of ``N`` observations has ``N - 1`` transitions. A chunk that starts
-near the end is clamped: the future observation is ``min(frame + horizon, N - 1)`` and the action
+near the end is clamped: the future observation is ``min(frame + world_horizon, N - 1)`` and the action
 steps without an observed successor are filled with a real neighbouring action and marked invalid.
 The last observation is a legal current frame with no valid action at all.
 
@@ -52,8 +52,9 @@ import numpy as np
 import torch
 from torch import Tensor
 
+from wac.dataloader import DEFAULT_CHUNK_HORIZON
 from wac.dataloader.cache import episode_cache_path, episode_language_context_path, read_language_context
-from wac.dataloader.rewards import FRAME, validate_aggregation, validate_smoothing
+from wac.dataloader.rewards import validate_smoothing
 
 logger = logging.getLogger(__name__)
 Value = TypeVar("Value")
@@ -277,10 +278,10 @@ class SimulationDataset(EpisodeDataset):
 
     Conventions shared by these datasets:
 
-    * chunks are :data:`wac.dataloader.rewards.HORIZON` = 16 frames for the actor and the world model;
+    * the actor proposes a chunk and the world model predicts the endpoint of its first 16 steps;
     * every demonstration succeeds at its last observation, so the labels are
       ``reward = 1, cont = 0`` there and ``reward = 0, cont = 1`` before;
-    * ``reward_smoothing`` / ``reward_aggregation`` optionally turn the binary reward into a
+    * ``reward_smoothing`` optionally turns the binary reward into a
       regression target (:mod:`wac.dataloader.rewards`);
     * states and actions are z-scored with the statistics file at ``stats_path``
       (``state_dim`` / ``action_dim`` wide).
@@ -290,10 +291,10 @@ class SimulationDataset(EpisodeDataset):
     action_dim: int
 
     def __init__(self, data_path: str | Path, *, cache_dir: str | Path, stats_path: str | Path,
-                 context_tokens: int | None = None, reward_smoothing: dict | None = None,
-                 reward_aggregation: str = FRAME) -> None:
+                 chunk_horizon: int = DEFAULT_CHUNK_HORIZON, context_tokens: int | None = None,
+                 reward_smoothing: dict | None = None) -> None:
+        self.chunk_horizon = chunk_horizon
         self.reward_smoothing = validate_smoothing(reward_smoothing)
-        self.reward_aggregation = validate_aggregation(reward_aggregation, smoothing=self.reward_smoothing)
         super().__init__(data_path, cache_dir=cache_dir, context_tokens=context_tokens)
         self.stats_path = str(Path(stats_path).expanduser().resolve())
         self._normalizer: FeatureNormalizer | None = None

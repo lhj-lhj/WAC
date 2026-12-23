@@ -18,29 +18,32 @@ A single-arm task fills the right-arm half and the first two views. Its left-arm
 left-wrist tokens are zero *after* normalization / encoding and are flagged by ``state_dim_mask``,
 ``action_dim_mask`` and ``image_token_mask``.
 
-**Task ids.** ``task_id`` is the index in :data:`LEGACY_TASKS`, the nine tasks of the first mixed
-release. The current dataset is the eight-task view :data:`TASKS` (``bimanual_unlock_ipad`` is
-excluded) and keeps the nine-task statistics file, because existing checkpoints were trained with
-those ids and that normalization.
+**Task ids.** Episode task IDs follow the eight-task manifest order in TASKS.
+The prepared statistics file can describe a larger source dataset. Use its stored
+normalization unchanged and validate episode names separately.
 """
 
 from __future__ import annotations
 
+import bisect
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
 from torch import Tensor
 
+from wac.dataloader import DEFAULT_CHUNK_HORIZON, WORLD_HORIZON
 from wac.dataloader.base import FeatureNormalizer, SimulationDataset, lru_get, read_json
+from wac.dataloader.cache import read_language_context
+from wac.dataloader.images import load_image_cache
 from wac.dataloader.paired import PairedRows
-from wac.dataloader.rewards import HORIZON, label_reward
+from wac.dataloader.rewards import label_reward
 
 TASKS = ("click_mouse", "fold_glasses", "hammer_nail", "pick_bucket", "water_plant",
          "bimanual_hanoi", "bimanual_microwave_cook", "bimanual_photograph")
-LEGACY_TASKS = TASKS + ("bimanual_unlock_ipad",)
 IMAGE_PROFILE = "dexjoco_mixed_rgb3"
 STATE_DIM, ACTION_DIM, IMAGE_TOKENS = 46, 44, 768          # bimanual layout; a single arm / two views use half / 512
 SOURCE_COLUMNS = ["observation.state", "action", "frame_index", "episode_index"]
@@ -48,8 +51,8 @@ SOURCE_COLUMNS = ["observation.state", "action", "frame_index", "episode_index"]
 
 # ---------------------------------------------------------------------------------------------- layout
 def dual(task: str) -> bool:
-    """Whether ``task`` is bimanual. Tasks outside the nine-task list are rejected."""
-    if task not in LEGACY_TASKS:
+    """Whether ``task`` is bimanual. Tasks outside the eight-task list are rejected."""
+    if task not in TASKS:
         raise ValueError(f"Unadmitted task: {task}")
     return task.startswith("bimanual_")
 
@@ -82,11 +85,13 @@ def canonical_action(action, task: str) -> np.ndarray:
     return action if dual(task) else np.concatenate((action, np.zeros_like(action)), -1)
 
 
-def cameras(task: str) -> dict[str, str]:
+def cameras(task: str, *, randomized: bool = False) -> dict[str, str]:
     """View role -> official camera of the task, in the order the views are encoded."""
     if dual(task):
-        return {"primary": "ego", "wrist": "wrist_right", "wrist_left": "wrist_left"}
-    return {"primary": "ego_right" if task == "click_mouse" else "front", "wrist": "wrist"}
+        return {"primary": "random_camera" if randomized else "ego", "wrist": "wrist_right", "wrist_left": "wrist_left"}
+    # Randomization replaces front/ego only. Click mouse always uses the right eye.
+    front = "random_camera" if randomized else "front"
+    return {"primary": "ego_right" if task == "click_mouse" else front, "wrist": "wrist"}
 
 
 # ---------------------------------------------------------------------------------------------- manifest
@@ -110,6 +115,12 @@ def _resolve(root: Path, value: str) -> Path:
     return path.resolve() if path.is_absolute() else (root / path).resolve()
 
 
+def episode_from_row(root: Path, row: dict) -> Episode:
+    return Episode(row["episode_id"], row["task"], _resolve(root, row["source_parquet"]),
+                   row["source_row_start"], row["source_row_stop"], row["source_episode_index"],
+                   row["source_videos"], row["length"], _resolve(root, row["reward_path"]), row["instruction"])
+
+
 def discover_episodes(root: str | Path) -> list[Episode]:
     """The episodes of ``meta/manifest.json`` in manifest order.
 
@@ -119,10 +130,7 @@ def discover_episodes(root: str | Path) -> list[Episode]:
     root = Path(root)
     path = root / "meta/manifest.json"
     try:
-        records = [Episode(row["episode_id"], row["task"], _resolve(root, row["source_parquet"]),
-                           row["source_row_start"], row["source_row_stop"], row["source_episode_index"],
-                           row["source_videos"], row["length"], _resolve(root, row["reward_path"]), row["instruction"])
-                   for row in read_json(path)["episodes"]]
+        records = [episode_from_row(root, row) for row in read_json(path)["episodes"]]
     except (KeyError, TypeError) as error:
         raise ValueError(f"Malformed episode entry in {path}: {error!r}") from error
     for record in records:
@@ -211,7 +219,7 @@ class MixedDexJoCoDataset(SimulationDataset):
         records = discover_episodes(self.data_path)
         self._labels = [load_episode_labels(record) for record in records]
         self._load_statistics()
-        self._task_ids = {task: index for index, task in enumerate(LEGACY_TASKS)}
+        self._task_ids = {task: index for index, task in enumerate(TASKS)}
         self._index_episodes(records)
 
     def close(self) -> None:
@@ -225,8 +233,8 @@ class MixedDexJoCoDataset(SimulationDataset):
         episode, frame = self._locate(index)
         record = self.records[episode]
         last = record.length - 1
-        endpoint = min(frame + HORIZON, last)
-        steps = frame + np.arange(HORIZON)
+        endpoint = min(frame + WORLD_HORIZON, last)
+        steps = frame + np.arange(self.chunk_horizon)
         state, action = lru_get(self._vectors_cache, episode, 8, lambda: vectors(record, self._source_cache))
         state_mask, action_mask, image_mask = feature_masks(record.task)
         normalizer = self._normalizer
@@ -245,14 +253,121 @@ class MixedDexJoCoDataset(SimulationDataset):
             image_token_mask=torch.from_numpy(image_mask),
             action_loss_mask=torch.tensor(1.), cont_loss_mask=torch.tensor(1.), is_play=torch.tensor(False),
             reward_target=torch.tensor([reward[frame]]), cont=torch.tensor([cont[frame]]),
-            chunk_horizon=torch.tensor(HORIZON), world_horizon=torch.tensor(HORIZON),
+            chunk_horizon=torch.tensor(self.chunk_horizon), world_horizon=torch.tensor(WORLD_HORIZON),
             task_id=torch.tensor(self._task_ids[record.task]), episode_id=torch.tensor(episode),
             frame_index=torch.tensor(frame))
         if self.reward_smoothing is not None:
-            label_reward(row, frame, int(record.length), True, smoothing=self.reward_smoothing,
-                         aggregation=self.reward_aggregation)
+            label_reward(row, frame, int(record.length), True, smoothing=self.reward_smoothing)
         return row
 
 
 class PairedMixedDexJoCoDataset(PairedRows, MixedDexJoCoDataset):
     """The same frames as ``[anchor, successor]`` pair members, indexed by :class:`~wac.dataloader.paired.PairIndex`."""
+
+
+class DexJoCoRolloutDataset(torch.utils.data.Dataset):
+    """Read recorded frames and outcomes from DATASET_COMPLETE.json and each trajectory.npz.
+
+    A rollout has N observations and N - 1 actions. Failed final states remain valid
+    TD endpoints. Recorded controls condition the world model without imitation.
+    """
+
+    image_profile = IMAGE_PROFILE
+
+    def __init__(self, root: str | Path, *, stats_path: str | Path, chunk_horizon: int = DEFAULT_CHUNK_HORIZON,
+                 context_tokens: int | None = None) -> None:
+        self.chunk_horizon = chunk_horizon
+        self.root = Path(root)
+        self.stats_path = str(stats_path)
+        self.cache_dir = self.root / "cache"
+        self.context_tokens = context_tokens
+        self.records: list = []
+        self.stage2_verified_outcomes: list[bool] = []
+        self._cache: OrderedDict = OrderedDict()
+
+    def open(self) -> None:
+        if self.records:
+            return
+        path = self.root / "DATASET_COMPLETE.json"
+        try:
+            records = [SimpleNamespace(**row, attempt=(self.root / row["final"]).parent)
+                       for row in read_json(path)["episodes"]]
+            malformed = [record.episode_id for position, record in enumerate(records)
+                         if record.episode_id != position or type(record.success) is not bool or record.length < 2]
+            for record in records:
+                dual(record.task)
+        except (KeyError, TypeError, AttributeError) as error:
+            raise ValueError(f"Malformed rollout entry in {path}: {error!r}") from error
+        if malformed or not records:
+            raise ValueError(f"Rollouts of {path} need episode_id = position, a boolean success and at least two "
+                             f"frames; first offending ids: {malformed[:5]}")
+        self.normalizer = MixedNormalizer.from_stats(self.stats_path)
+        lengths = np.array([record.length for record in records])
+        self.episode_stops = np.cumsum(lengths)
+        self.episode_starts = self.episode_stops - lengths
+        self.stage2_verified_outcomes = [record.success for record in records]
+        self.records = records
+
+    @property
+    def normalization_stats(self) -> dict[str, dict]:
+        self.open()
+        return {"default": self.normalizer.payload}
+
+    def __len__(self) -> int:
+        self.open()
+        return int(self.episode_stops[-1])
+
+    def _episode(self, record) -> tuple:
+        """Canonical state / action, labels, latents and language context of one rollout."""
+        path = record.attempt / "trajectory.npz"
+        try:
+            with np.load(path, allow_pickle=False) as payload:
+                state, action, reward, cont = [payload[key] for key in ("state", "action", "reward", "cont")]
+        except FileNotFoundError:
+            raise
+        except Exception as error:
+            raise ValueError(f"Unreadable trajectory: {path}") from error
+        length, bimanual = record.length, dual(record.task)
+        if (state.shape != (length, STATE_DIM if bimanual else STATE_DIM // 2)
+                or action.shape != (length - 1, ACTION_DIM if bimanual else ACTION_DIM // 2)
+                or reward.shape != (length,) or cont.shape != (length,)):
+            raise ValueError(f"Trajectory {path}: {length} frames of {record.task} cannot have state "
+                             f"{list(state.shape)}, action {list(action.shape)}, reward {list(reward.shape)}")
+        continues = np.ones(length)
+        continues[-1] = 0 if record.success else 1
+        if not np.array_equal(cont, continues) or reward[0] != 0 or not np.isin(reward, [0, 1]).all():
+            raise ValueError(f"Trajectory {path}: reward / continuation contradict the recorded outcome")
+        latents = load_image_cache(self.cache_dir / "images" / f"episode_{record.episode_id:06d}.pt", length,
+                                   profile=self.image_profile)
+        context = read_language_context(self.cache_dir / "text" / f"episode_{record.episode_id:06d}.pt",
+                                        self.context_tokens)
+        return canonical_state(state, record.task), canonical_action(action, record.task), reward, cont, latents, context
+
+    def __getitem__(self, index: int) -> dict[str, Tensor]:
+        self.open()
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        episode = bisect.bisect_right(self.episode_stops, index)
+        record = self.records[episode]
+        frame = int(index - self.episode_starts[episode])
+        last = record.length - 1
+        endpoint = min(frame + WORLD_HORIZON, last)
+        steps = frame + np.arange(self.chunk_horizon)
+        state, action, reward, cont, latents, (context, context_mask) = lru_get(
+            self._cache, episode, 4, lambda: self._episode(record))
+        state_mask, action_mask, image_mask = feature_masks(record.task)
+        normalizer = self.normalizer
+        return dict(
+            context=context, context_mask=context_mask,
+            current_latents=latents[frame], future_latents=latents[endpoint],
+            state=torch.from_numpy((normalizer.normalize_state(state[frame]) * state_mask).copy()),
+            future_state=torch.from_numpy((normalizer.normalize_state(state[endpoint]) * state_mask).copy()),
+            action=torch.from_numpy(
+                (normalizer.normalize_action(action[np.minimum(steps, last - 1)]) * action_mask).copy()),
+            action_dim_mask=torch.from_numpy(action_mask), state_dim_mask=torch.from_numpy(state_mask),
+            image_token_mask=torch.from_numpy(image_mask), action_valid_mask=torch.from_numpy(steps < last),
+            action_loss_mask=torch.tensor(0.), cont_loss_mask=torch.tensor(1.), is_play=torch.tensor(False),
+            reward_target=torch.tensor([reward[frame]]), cont=torch.tensor([cont[frame]]),
+            chunk_horizon=torch.tensor(self.chunk_horizon), world_horizon=torch.tensor(WORLD_HORIZON),
+            task_id=torch.tensor(TASKS.index(record.task)), episode_id=torch.tensor(episode),
+            frame_index=torch.tensor(frame))

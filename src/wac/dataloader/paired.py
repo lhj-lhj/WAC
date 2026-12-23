@@ -8,6 +8,8 @@ anchor frame itself, and the two rows still keep their distinct roles.
 
 Pair keys added to a row:
 
+``steps_to_endpoint``    actual length of this row’s next chunk, excluding padding
+``steps_to_completion``  controls remaining to success, or -1 for failures and timeouts
 ``td_anchor``            True for the anchor, False for the successor
 ``pair_id``              flat frame id of the anchor (equal within a pair)
 ``pair_endpoint_frame``  frame of the successor within the episode (equal within a pair)
@@ -23,7 +25,7 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from wac.dataloader.rewards import CHUNK, HORIZON, label_reward
+from wac.dataloader import WORLD_HORIZON
 
 
 @dataclass(frozen=True)
@@ -33,10 +35,15 @@ class PairIndex:
     successor: bool
 
 
-def annotate_pair(sample: dict, *, anchor: int, successor: bool, endpoint_frame: int, source: int = 0,
-                  successful: bool = True, current_valid: bool = True) -> dict:
+def annotate_pair(sample: dict, *, anchor: int, successor: bool, endpoint_frame: int, episode_length: int,
+                  source: int = 0, successful: bool = True, current_valid: bool = True) -> dict:
     """Return ``sample`` with the pair keys of one pair member."""
-    return dict(sample, td_anchor=torch.tensor(not successor),
+    remaining = episode_length - 1 - int(sample["frame_index"])
+    if remaining < 0:
+        raise ValueError("Pair member outside the recorded episode")
+    return dict(sample, steps_to_endpoint=torch.tensor(min(remaining, WORLD_HORIZON)),
+                steps_to_completion=torch.tensor(remaining if successful else -1),
+                td_anchor=torch.tensor(not successor),
                 pair_id=torch.tensor(anchor), pair_endpoint_frame=torch.tensor(endpoint_frame),
                 source_id=torch.tensor(source), episode_success=torch.tensor(successful),
                 current_loss_mask=torch.tensor(current_valid, dtype=torch.bool))
@@ -45,46 +52,45 @@ def annotate_pair(sample: dict, *, anchor: int, successor: bool, endpoint_frame:
 def validate_pairs(batch: dict) -> None:
     """Check that a collated batch is ``[anchor, successor, anchor, successor, ...]`` of intact pairs.
 
-    Called before successor values (odd rows) are used as targets of the anchors (even rows).
+    Called once on the CPU before sending the batch to the training device.
     """
     role = batch["td_anchor"].reshape(-1).bool()
     if not len(role) or len(role) % 2 or not bool(role[::2].all()) or bool(role[1::2].any()):
         raise ValueError("Paired TD requires adjacent [anchor, successor] rows in each microbatch")
-    keys = ("pair_id", "source_id", "episode_id", "task_id", "pair_endpoint_frame")
-    if "mixture_source_id" in batch:
-        keys += ("mixture_source_id",)
-    if "embodiment_id" in batch:
-        keys += ("embodiment_id",)
+    reward = batch["reward_target"]
+    if not bool(((reward >= 0) & (reward <= 1)).all()) or not bool(((batch["cont"] == 0) | (batch["cont"] == 1)).all()):
+        raise ValueError("Expected frame rewards in [0, 1] and binary continuation labels")
+    keys = ("pair_id", "source_id", "episode_id", "task_id", "pair_endpoint_frame", "episode_success")
     for key in keys:
         value = batch[key].reshape(-1)
         if len(value) != len(role) or not torch.equal(value[::2], value[1::2]):
             raise ValueError("Broken TD pair: " + key)
     if not torch.equal(batch["frame_index"][1::2], batch["pair_endpoint_frame"][::2]):
         raise ValueError("Successor is not the recorded chunk endpoint")
+    steps = batch["steps_to_endpoint"].reshape(-1)
+    remaining = batch["steps_to_completion"].reshape(-1)
+    frames = batch["frame_index"].reshape(-1)
+    success = batch["episode_success"].reshape(-1).bool()
+    if (steps.shape != role.shape or remaining.shape != role.shape
+            or not torch.equal(steps[::2], frames[1::2] - frames[::2])
+            or not bool(((steps >= 0) & (steps <= WORLD_HORIZON)).all())):
+        raise ValueError("TD interval differs from the recorded chunk")
+    if (not torch.equal(remaining >= 0, success) or bool((remaining < -1).any())
+            or not torch.equal(remaining[::2] - remaining[1::2], steps[::2] * success[::2])
+            or not torch.equal(remaining == 0, batch["cont"].reshape(-1) == 0)
+            or bool((success & (steps != remaining.clamp_max(WORLD_HORIZON))).any())):
+        raise ValueError("TD completion distance differs from the recorded outcome")
     if not bool(batch["current_loss_mask"][::2].all()):
         raise ValueError("A failed terminal observation cannot be a TD anchor")
-
-
-def check_pair_observations(anchor: dict, successor: dict) -> None:
-    """Check that the successor row is exactly the future observation of the anchor row."""
-    if (int(anchor["episode_id"]) != int(successor["episode_id"])
-            or not torch.equal(anchor["future_state"], successor["state"])
-            or not torch.equal(anchor["future_latents"], successor["current_latents"])):
-        raise ValueError("Pair crosses an episode or mismatches the certified endpoint")
 
 
 class PairedRows:
     """Mixin that serves a :class:`~wac.dataloader.base.SimulationDataset` of frame rows as pair members.
 
     ``dataset[PairIndex(anchor, False)]`` is the frame row of the anchor; ``PairIndex(anchor, True)``
-    is the frame row of its endpoint ``min(anchor + pair_horizon, last frame of the episode)``.
-    ``pair_horizon`` defaults to 16; online sources set it to their world horizon. Both get
-    the pair keys. With chunk rewards the successor's reward is the sum over the transition
-    ``(anchor, endpoint]`` -- shorter than a chunk at the end of an episode -- instead of its own
-    preceding chunk. Expert demonstrations always succeed, so every row is a valid current frame.
+    is the recorded endpoint. Both observations keep their own frame rewards.
+    Expert demonstrations always succeed, so every row is a valid current frame.
     """
-
-    pair_horizon = HORIZON
 
     def _get_data(self, index: PairIndex) -> dict[str, Tensor]:
         if not isinstance(index, PairIndex):
@@ -94,11 +100,8 @@ class PairedRows:
             raise IndexError(index.anchor)
         episode, _ = self._locate(index.anchor)
         last = int(self.episode_stops[episode]) - 1
-        endpoint = min(index.anchor + self.pair_horizon, last)
+        endpoint = min(index.anchor + WORLD_HORIZON, last)
         row = super()._get_data(endpoint if index.successor else index.anchor)
-        if index.successor and self.reward_aggregation == CHUNK:
-            label_reward(row, int(row["frame_index"]), int(self.records[episode].length), True,
-                         smoothing=self.reward_smoothing, aggregation=self.reward_aggregation,
-                         window=endpoint - index.anchor)
         return annotate_pair(row, anchor=index.anchor, successor=index.successor,
+                             episode_length=int(self.records[episode].length),
                              endpoint_frame=endpoint - int(self.episode_starts[episode]))

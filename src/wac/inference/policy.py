@@ -1,18 +1,16 @@
 """Load the actor, optional adapted world model, and their training-time observation transforms."""
+
 from pathlib import Path
 
 import numpy as np
 import torch
-from flux2.autoencoder import AutoEncoder, AutoEncoderParams
-from safetensors.torch import load_file
 
+from wac.checkpoint import load_checkpoint, open_checkpoint, read_normalization_stats
 from wac.dataloader.base import FeatureNormalizer
 from wac.dataloader.cache import crop_language_context, format_prompt
-from wac.dataloader.dexjoco import TASKS, cameras, canonical_state, dual, feature_masks
-from wac.dataloader.images import VIEW_KEYS, build_dexjoco_vae_input, build_g3_vae_input
+from wac.dataloader.dexjoco import canonical_state, feature_masks
 from wac.inference.planning import choose
-from wac.model.encoders import TextEmbedder, encode_g3_image_tokens, encode_multiview_image_tokens
-from wac.train.utils.checkpointing import load_checkpoint, open_checkpoint, read_normalization_stats
+from wac.model.encoders import TextEmbedder, encode_views, load_vae
 
 
 def checkpoint(path, profile):
@@ -30,6 +28,8 @@ class Policy:
         self.profile, self.device = profile, torch.device(device)
         self.mode, self.candidates = mode, candidates
         record, stats = checkpoint(actor, profile)
+        if record.stage != "pretrain":
+            raise ValueError("--actor requires a Stage1 checkpoint")
         self.norm = FeatureNormalizer.from_payload(stats)
         self.world_norm = self.norm
         self.data = record.config["data"]
@@ -40,8 +40,6 @@ class Policy:
             model.disable_gradient_checkpointing()
             return model
 
-        self.actor = load(record.weights)
-        self.world = self.actor
         world_record = record
         if world is not None:
             if mode != "wm-planning":
@@ -50,16 +48,14 @@ class Policy:
             normalization = FeatureNormalizer.from_payload(world_stats)
             if not self.norm.matches(normalization):
                 self.world_norm = normalization
-            if world_record.weights != record.weights:
-                self.world = load(world_record.weights)
+        self.actor = load(record)
+        self.world = self.actor if world_record.weights == record.weights else load(world_record)
         if mode == "wm-planning":
             if self.world.world_horizon != self.execute or self.execute > self.actor.chunk_horizon:
                 raise ValueError("Execution horizon must equal the world prediction horizon")
             if world_record.config["data"].get("context_tokens") != self.data.get("context_tokens"):
                 raise ValueError("Actor and world model use different language context lengths")
-        self.vae = AutoEncoder(AutoEncoderParams())
-        self.vae.load_state_dict(load_file(str(ae)), strict=True)
-        self.vae.to(device=self.device, dtype=torch.bfloat16).eval().requires_grad_(False)
+        self.vae = load_vae(ae, self.device)
         self.text = TextEmbedder(Path(text), self.device).eval()
         self.instruction = None
         self.reset(0)
@@ -81,25 +77,17 @@ class Policy:
             self.language = dict(context=context[None], context_mask=mask[None])
             self.instruction = instruction
         batch = dict(self.language)
-        if self.profile == "robotwin50":
-            pixels = build_g3_vae_input({key: views[name] for key, name in zip(VIEW_KEYS, ("head", "left", "right"))})
-            latents = encode_g3_image_tokens(self.vae, pixels)
-            width = 14
-        else:
-            if task not in TASKS:
-                raise ValueError(f"Expected one of {TASKS}")
-            mapping = cameras(task)
-            pixels = build_dexjoco_vae_input({key: views[name] for key, name in mapping.items()}, keys=tuple(mapping))
-            latents = encode_multiview_image_tokens(self.vae, pixels)
+        latents = encode_views(self.vae, self.profile, task, views)
+        width = self.actor.action_dim
+        if self.profile == "dexjoco_mixed8":
             sm, am, im = feature_masks(task)
             state = canonical_state(np.asarray(state)[:int(sm.sum())], task)
-            if not dual(task):
-                latents = torch.cat((latents, latents.new_zeros(1, 256, 128)), dim=1)
             for key, mask in (("state_dim_mask", sm), ("action_dim_mask", am), ("image_token_mask", im)):
                 batch[key] = torch.as_tensor(mask, device=self.device)[None]
             width = int(am.sum())
         if np.ndim(state) != 1 or latents.shape[0] != 1:
             raise ValueError("Pass one state vector and one frame per camera")
+
         def normalized_state(normalizer):
             values = torch.as_tensor(normalizer.normalize_state(state), device=self.device, dtype=torch.bfloat16)[None]
             return values * batch["state_dim_mask"] if "state_dim_mask" in batch else values

@@ -57,6 +57,9 @@ PROFILES = {
 # ---------------------------------------------------------------------------------------------- pixels
 def _rgb_thwc(value) -> np.ndarray:
     """Any RGB frame or batch (CHW / HWC / NCHW / NHWC; uint8 or float in [0, 1]) as uint8 ``[N, H, W, 3]``."""
+    # MuJoCo returns vertically flipped views with a negative row stride.
+    if isinstance(value, np.ndarray):
+        value = np.ascontiguousarray(value)
     value = torch.as_tensor(value).detach().cpu()
     if value.ndim == 3:
         value = value.unsqueeze(0)
@@ -154,12 +157,3 @@ def load_image_cache(path: str | Path, length: int | None = None, *, profile: st
         raise ValueError(f"Image cache {path}: expected bfloat16 [{frames}, {expected[0]}, {expected[1]}] "
                          f"for profile {profile}, got {found}")
     return value
-
-
-def has_image_cache(path: str | Path, length: int | None = None, *, profile: str) -> bool:
-    """Whether a readable latent cache of the right shape exists (cache preparation resumes on this)."""
-    try:
-        load_image_cache(path, length, profile=profile)
-    except (FileNotFoundError, ValueError):
-        return False
-    return True

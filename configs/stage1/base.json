@@ -1,4 +1,9 @@
 {
+  "data": {
+    "chunk_horizon": 30,
+    "world_horizon": 16,
+    "execution_horizon": 16
+  },
   "model": {
     "future_state_tokens": 2,
     "state_tokens": 2,
@@ -73,11 +78,30 @@
   },
   "schema_version": 2,
   "objectives": {
+    "loss_weights": {
+      "image_loss": 0.5,
+      "action_loss": 1.0,
+      "future_state_loss": 0.4,
+      "reward_loss": 0.1,
+      "cont_loss": 0.1,
+      "value_loss": 0.1,
+      "q_loss": 0.1
+    },
+    "cont_balance_alpha": 0.5,
     "td": {
-      "mode": "off"
+      "mode": "step_cost",
+      "discount_per_step": 0.997
     },
     "reward": {
-      "mode": "off"
+      "mode": "linear_mse",
+      "aggregation": "frame",
+      "smoothing": {
+        "kind": "pre_success_gaussian",
+        "sigma_frames": 16.0,
+        "window_frames": 48,
+        "normalization": "peak_one"
+      },
+      "balance_alpha": 0.5
     }
   }
 }

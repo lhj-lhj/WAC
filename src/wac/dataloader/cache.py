@@ -7,7 +7,6 @@ is a dict ``{"text_hidden_states": bfloat16 [512, 7680], "text_attention_mask": 
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 import torch
@@ -28,12 +27,6 @@ def episode_cache_path(task_dir: str | Path, episode_index: int) -> Path:
 
 
 def episode_language_context_path(task_dir: str | Path, episode_index: int) -> Path:
-    """Language cache file of an episode.
-
-    ``DEXRSI_LANGUAGE_CACHE_ROOT`` redirects the lookup to another cache root, so that a new image
-    cache can reuse an existing language cache.
-    """
-    task_dir = os.environ.get("DEXRSI_LANGUAGE_CACHE_ROOT", task_dir)
     return Path(task_dir) / "text" / f"episode_{episode_index:06d}.pt"
 
 
@@ -72,12 +65,3 @@ def read_language_context(path: str | Path, tokens: int | None = None) -> tuple[
             f"Language cache {path}: expected bfloat16 {list(CONTEXT_SHAPE)} hidden states and a bool [512] mask, "
             f"got {context.dtype} {list(context.shape)} and {mask.dtype} {list(mask.shape)}")
     return crop_language_context(context, mask, tokens)
-
-
-def has_language_cache(path: str | Path) -> bool:
-    """Whether a readable language cache of the right shape exists (cache preparation resumes on this)."""
-    try:
-        read_language_context(path)
-    except (FileNotFoundError, ValueError):
-        return False
-    return True

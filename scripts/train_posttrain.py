@@ -6,7 +6,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "third_party/flux2/src")]
 
-from wac.train.adaptation.cli import main  # noqa: E402
+from wac.train.launch import main  # noqa: E402
 
 if __name__ == "__main__":
-    main()
+    main("stage2")

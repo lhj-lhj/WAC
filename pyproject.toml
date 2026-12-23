@@ -1,11 +1,13 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "wac"
 version = "0.3.0"
 description = "WAC: unified World–Actor–Critic model for dexterous policy optimization"
+readme = "README.md"
+license-files = ["licenses/*"]
 requires-python = ">=3.10"
 dependencies = [
   "torch>=2.7,<2.9", "torchvision>=0.22,<0.24", "numpy>=1.26,<2.3",
@@ -16,12 +18,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+data = ["h5py>=3.10", "av>=12"]
 train = ["deepspeed>=0.18,<0.19", "wandb>=0.27"]
 dexjoco = ["scipy>=1.14"]
-dev = ["pytest>=8", "build>=1.2"]
+dev = ["pytest>=8", "build>=1.2", "h5py>=3.10", "av>=12", "scipy>=1.14"]
 
 [tool.setuptools]
-license-files = ["licenses/*"]
 package-dir = {"" = "src", "flux2" = "third_party/flux2/src/flux2"}
 
 [tool.setuptools.packages.find]
@@ -30,4 +32,4 @@ include = ["wac*", "flux2*"]
 namespaces = true
 
 [tool.setuptools.package-data]
-"wac.train.utils" = ["zero2.json"]
+"wac.train" = ["zero2.json"]

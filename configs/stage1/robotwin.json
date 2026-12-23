@@ -10,7 +10,6 @@
   "data": {
     "fps": 0,
     "action_dim": 14,
-    "chunk_horizon": 16,
     "dataset_profile": "robotwin50",
     "state_dim": 14,
     "image_profile": "g3",
@@ -34,32 +33,5 @@
     "tracker_project": "WAC",
     "backbone_freeze_steps": 0,
     "run_name": "robotwin-stage1"
-  },
-  "objectives": {
-    "loss_weights": {
-      "image_loss": 0.5,
-      "action_loss": 1.0,
-      "future_state_loss": 0.4,
-      "reward_loss": 0.1,
-      "cont_loss": 0.1,
-      "value_loss": 0.1,
-      "q_loss": 0.1
-    },
-    "cont_balance_alpha": 0.5,
-    "td": {
-      "mode": "reward_bootstrap",
-      "discount_per_pair": 0.98
-    },
-    "reward": {
-      "mode": "linear_mse",
-      "aggregation": "endpoint_chunk_sum",
-      "smoothing": {
-        "kind": "pre_success_gaussian",
-        "sigma_frames": 16.0,
-        "window_frames": 48,
-        "normalization": "episode_sum_one"
-      },
-      "balance_alpha": 0.5
-    }
   }
 }

@@ -2,30 +2,25 @@
 import copy
 import math
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 
-from tiny_model import DISCOUNTED_REWARD, SMOOTHING, EpisodeSource, paired_fixture, training_kwargs
+from tiny_model import SMOOTHING, EpisodeSource, paired_fixture, training_kwargs
 from wac.config.adaptation import DEFAULT_LOSS_WEIGHTS
-from wac.dataloader.rollouts import BalancedFrames, PairedFrames, RealTransitions, TaskBalancedFrames
-from wac.train.objectives.td import td_target
-from wac.train.adaptation.step import paired_losses
-from wac.train.adaptation.trainer import AdaptationTrainer
-from wac.train.objectives.losses import ContinuationWindow, RewardWindow, continuation_mask
-from wac.train.objectives.paired_td import PairedLossWindow
+from wac.dataloader.paired import validate_pairs
 from wac.dataloader.rewards import smooth_terminal_reward
-from wac.train.adaptation.world_value import (WorldValuePairedFrames, WorldValueTransitions,
-                                           configure_world_value_only, discounted_reward, value_target)
+from wac.dataloader.rollouts import RealTransitions, WorldValuePairedFrames, WorldValueTransitions
+from wac.train.forward import paired_losses
+from wac.train.losses import (
+    ContinuationWindow, PairedLossWindow, RewardWindow, continuation_mask, paired_critic_losses, step_cost_target,
+)
 
 
-
-def weighted_step(model, batch, *, weights=None, **kwargs):
+def weighted_step(model, batch, **kwargs):
     """Losses of one paired forward and their weighted sum, as the trainer forms it."""
-    weights = dict(DEFAULT_LOSS_WEIGHTS, q_loss=0.) if weights is None else weights
-    losses = paired_losses(model, batch, compute_action_loss=weights['action_loss'] > 0, **kwargs)
-    return sum(losses[name] * weights[name] for name in losses), losses
+    losses = paired_losses(model, batch, compute_action_loss=False, train_world_q=True, cont_enabled=True, **kwargs)
+    return sum(losses[name] * DEFAULT_LOSS_WEIGHTS[name] for name in losses), losses
 
 
 class RealTransitionTests(unittest.TestCase):
@@ -69,16 +64,16 @@ class RealTransitionTests(unittest.TestCase):
         raw = RealTransitions(EpisodeSource([70]), EpisodeSource([70], [True]))
         soft = RealTransitions(EpisodeSource([70]), EpisodeSource([70], [True]), reward_smoothing=SMOOTHING)
         for rank in range(8):
-            x = BalancedFrames(raw, rank=rank, world_size=8, terminal_fraction=.02)
-            y = BalancedFrames(soft, rank=rank, world_size=8, terminal_fraction=.02)
+            x = WorldValuePairedFrames(raw, rank=rank, world_size=8, terminal_fraction=.02)
+            y = WorldValuePairedFrames(soft, rank=rank, world_size=8, terminal_fraction=.02)
             for _ in range(3):
-                self.assertTrue(torch.equal(x.sample_indices(32), y.sample_indices(32)))
+                self.assertTrue(torch.equal(x.sample_indices(16), y.sample_indices(16)))
 
 
 class PairTests(unittest.TestCase):
     def test_every_start_pairs_with_its_chunk_endpoint(self):
         from torch.utils.data import default_collate
-        from wac.dataloader.paired import check_pair_observations, validate_pairs
+        from data_fixtures import check_pair_observations
         data = RealTransitions(EpisodeSource([1, 8, 80]), EpisodeSource([1, 8, 80], [True, False, True]),
                                reward_smoothing=SMOOTHING)
         for index in range(len(data)):
@@ -101,43 +96,16 @@ class PairTests(unittest.TestCase):
 
 
 class SamplerTests(unittest.TestCase):
-    def test_task_roots_have_equal_source_task_quotas_on_every_rank(self):
-        import bisect
-        import collections
-        tasks = list('abcdefgh')
-        lengths = [3 + 11 * i + j for i in range(8) for j in range(3)]
-        names = [t for t in tasks for _ in range(3)]
-        data = RealTransitions(EpisodeSource(lengths, tasks=names),
-                               EpisodeSource(lengths, [i % 2 == 0 for i in range(24)], tasks=names))
-        for rank in range(8):
-            sampler = TaskBalancedFrames(data, tasks=tasks, rank=rank, world_size=8)
-            for _ in range(5):
-                state = sampler.state_dict()
-                ids = sampler.sample_indices(64)
-                sampler.load_state_dict(state)
-                self.assertTrue(torch.equal(ids, sampler.sample_indices(64)))
-                counts = collections.Counter()
-                for index in ids.tolist():
-                    source = int(index >= data.source_lengths[0])
-                    local = index - source * data.source_lengths[0]
-                    episode = bisect.bisect_right(data.current_stops[source], local)
-                    frame = local - (data.current_stops[source][episode - 1] if episode else 0)
-                    record = data.sources[source].records[episode]
-                    failed = source == 1 and not data.sources[1].stage2_verified_outcomes[episode]
-                    self.assertLess(frame, record.length - int(failed))   # never a failed final observation
-                    counts[source, record.task] += 1
-                self.assertEqual((len(counts), set(counts.values())), (16, {4}))
-
     def data(self):
         return RealTransitions(EpisodeSource([30, 40]), EpisodeSource([30, 40], [True, False]), reward_smoothing=SMOOTHING)
 
     def test_paired_frames_balance_sources_keep_terminal_quota_and_resume(self):
-        samplers = [PairedFrames(self.data(), seed=7, rank=r, world_size=8) for r in range(8)]
+        samplers = [WorldValuePairedFrames(self.data(), seed=7, rank=r, world_size=8) for r in range(8)]
         saved = copy.deepcopy(samplers[0].state_dict())
         batches = [s.sample(32) for s in samplers]
         first = batches[0]
         self.assertEqual(first['td_anchor'].tolist(), [True, False] * 16)
-        self.assertEqual(int(first['source_id'].sum()), 16)  # 8 expert pairs + 8 eval pairs
+        self.assertEqual(int(first['source_id'].sum()), 26)  # 3 expert pairs + 13 rollout pairs
         self.assertTrue(torch.equal(first['frame_index'][1::2], first['pair_endpoint_frame'][::2]))
         anchors = torch.cat([b['cont'].reshape(-1)[::2] for b in batches])
         self.assertGreaterEqual(int((anchors == 0).sum()), 6)  # forced successful-terminal anchors per global 256
@@ -152,21 +120,6 @@ class SamplerTests(unittest.TestCase):
             self.assertTrue(torch.equal(first[key], again[key]), key)
         with self.assertRaises(ValueError):
             samplers[0].sample(30)
-
-    def test_task_balanced_roots(self):
-        tasks = ['a', 'b']
-        data = RealTransitions(EpisodeSource([30, 40], tasks=tasks), EpisodeSource([30, 40], [True, False], tasks=tasks))
-        sampler = TaskBalancedFrames(data, tasks=tasks, seed=3)
-        ids = sampler.sample_indices(64)
-        expert = ids < data.source_lengths[0]
-        self.assertEqual(int(expert.sum()), 32)
-        # Expert task a occupies indices [0, 30); eval task a occupies [70, 100).
-        self.assertEqual(int((ids < 30).sum()), 16)
-        self.assertEqual(int(((ids >= 70) & (ids < 100)).sum()), 16)
-        with self.assertRaises(ValueError):
-            sampler.sample_indices(30)
-        with self.assertRaises(ValueError):
-            TaskBalancedFrames(data, tasks=['a', 'c'])
 
     def test_world_value_sampler_has_fixed_source_quota_and_resumes(self):
         class Lengths:
@@ -196,7 +149,7 @@ class SamplerTests(unittest.TestCase):
         ranks = len(opt.gpus)
         self.assertEqual((ranks, opt.microbatch, opt.global_batch, opt.accumulation), (8, 48, 384, 1))
         source = WorldValueTransitions(EpisodeSource([80]), EpisodeSource([80], [True]),
-                                       gamma_step=.99, reward_smoothing=SMOOTHING)
+                                       reward_smoothing=SMOOTHING)
         samplers = [WorldValuePairedFrames(source, rank=r, world_size=ranks,
                                            terminal_fraction=config.data.terminal_fraction) for r in range(ranks)]
         expert_totals = [0] * ranks
@@ -218,87 +171,72 @@ class SamplerTests(unittest.TestCase):
         self.assertEqual(expert_totals, [36] * ranks)
 
 
-class WorldValueOnlyTests(unittest.TestCase):
-    def test_discounted_reward_matches_the_definition(self):
-        for n in (2, 17, 29, 95):
-            raw = [math.exp(-.5 * ((n - 1 - t) / 16.) ** 2) if n - 1 - t <= 48 else 0. for t in range(n)]
-            raw = [x / sum(raw) for x in raw]
-            for t in range(n):
-                for window in (0, min(t, 7), min(t, 16)):
-                    start = t - window
-                    expected = sum(.99 ** i * raw[start + 1 + i] for i in range(window))
-                    actual = discounted_reward(t, n, True, gamma_step=.99, smoothing=SMOOTHING, window=window)
-                    self.assertAlmostEqual(actual, expected, places=13)
-                    self.assertEqual(discounted_reward(t, n, False, gamma_step=.99, smoothing=SMOOTHING,
-                                                       window=window), 0.)
+class WorldAndCriticTests(unittest.TestCase):
+    def test_frame_rewards_keep_their_peak_on_short_and_long_episodes(self):
+        for n in (1, 2, 17, 49, 95):
+            data = WorldValueTransitions(EpisodeSource([n]), EpisodeSource([n, 20], [True, False]),
+                                         reward_smoothing=SMOOTHING)
+            for index in range(len(data)):
+                for row in data.pair(index):
+                    success = index < 2 * n
+                    distance = (n if success else 20) - 1 - int(row['frame_index'])
+                    target = math.exp(-.5 * (distance / 16) ** 2) if success and distance <= 48 else 0.
+                    self.assertAlmostEqual(float(row['reward_target']), target, places=6)
+                    self.assertEqual(int(row['steps_to_completion']), distance if success else -1)
+                    self.assertEqual(int(row['steps_to_endpoint']), min(distance, 16))
+                    self.assertEqual(float(row['action_loss_mask']), 0.)
+                    self.assertNotIn('reward_window', row)
 
-    def test_chunk_rewards_compose_to_the_per_step_discounted_return(self):
-        rewards = [smooth_terminal_reward(i, 65, True, **SMOOTHING) for i in range(1, 65)]
-        chunks = [discounted_reward(t, 65, True, gamma_step=.99, smoothing=SMOOTHING) for t in (16, 32, 48, 64)]
-        self.assertAlmostEqual(sum(.99 ** (16 * j) * r for j, r in enumerate(chunks)),
-                               sum(.99 ** i * r for i, r in enumerate(rewards)), places=12)
-
-    def test_transitions_label_interval_rewards_and_disable_action_imitation(self):
-        data = WorldValueTransitions(EpisodeSource([40]), EpisodeSource([40], [True]), gamma_step=.99, reward_smoothing=SMOOTHING)
-        anchor, successor = data.pair(30)  # expert frame 30 -> endpoint 39 (partial tail)
-        self.assertEqual((int(anchor['reward_window']), int(successor['reward_window'])), (16, 9))
-        self.assertAlmostEqual(float(successor['reward_target']),
-                               discounted_reward(39, 40, True, gamma_step=.99, smoothing=SMOOTHING, window=9), places=6)
-        self.assertAlmostEqual(float(anchor['td_discount']), .99 ** 9, places=6)
-        self.assertEqual(float(anchor['td_endpoint_cont']), 0.)
-        self.assertEqual(float(anchor['action_loss_mask']), 0.)
-
-    def fixture(self):
-        model, batch = paired_fixture()
-        configure_world_value_only(model)
-        model.set_reward(DISCOUNTED_REWARD)
-        batch.update(reward_window=torch.tensor([0, 16]), td_discount=torch.tensor([.99 ** 16, .99 ** 9]),
-                     td_endpoint_cont=torch.ones(2))
-        return model, batch
-
-    def test_value_target_uses_successor_reward_and_detached_successor_value(self):
-        _, batch = self.fixture()
-        value = torch.tensor([2., 3.], requires_grad=True)
-        target = value_target(value, batch, gamma_step=.99)
-        self.assertAlmostEqual(float(target), .4 + .99 ** 16 * 3, places=6)
-        self.assertFalse(target.requires_grad)
-        # The anchor's own reward label does not enter its target.
-        altered = dict(batch, reward_target=torch.tensor([[.999], [.4]]))
-        self.assertTrue(torch.equal(target, value_target(value, altered, gamma_step=.99)))
-        with self.assertRaises(ValueError):
-            value_target(value, batch, gamma_step=.98)
-        batch['cont'][1] = 0
-        batch['td_endpoint_cont'][0] = 0  # successful terminal successor: reward kept, no bootstrap
-        self.assertAlmostEqual(float(value_target(value, batch, gamma_step=.99)), .4, places=6)
+    def test_anchor_v_and_world_q_ignore_reward_and_detach_the_endpoint(self):
+        from torch.utils.data import default_collate
+        data = WorldValueTransitions(EpisodeSource([40]), EpisodeSource([18], [False]),
+                                     reward_smoothing=SMOOTHING)
+        # Full transition, four-step successful tail, success self-pair and one-step timeout.
+        batch = default_collate([row for i in (0, 35, 39, 56) for row in data.pair(i)])
+        window = PairedLossWindow([batch], device="cpu")
+        values = torch.tensor([0., -.5] * 4, requires_grad=True)
+        q = torch.zeros(8, requires_grad=True)
+        losses = paired_critic_losses(values, q, batch, window, gamma_step=.997)
+        expected = torch.tensor([.5 * .997 ** 16 - 1, .997 ** 4 - 1, 0., .5 * .997 - 1])
+        batch["reward_target"].fill_(.7)
+        altered = paired_critic_losses(values, q, batch, window, gamma_step=.997)
+        for key in ("value_loss", "q_loss"):
+            torch.testing.assert_close(losses[key], .5 * expected.square().mean())
+            torch.testing.assert_close(losses[key], altered[key])
+        sum(losses.values()).backward()
+        for grad in (values.grad, q.grad):
+            torch.testing.assert_close(grad[::2], -expected / 4)
+            self.assertTrue((grad[1::2] == 0).all())
 
     def test_objective_has_no_actor_term_and_frozen_parameters_do_not_drift(self):
-        model, batch = self.fixture()
+        model, batch = paired_fixture()
         frozen = {n: p.detach().clone() for n, p in model.named_parameters() if not p.requires_grad}
         self.assertTrue(any(n.startswith('policy_expert.action_head') for n in frozen))
         outputs = []
 
         def hook(module, args, kwargs, prediction):
-            for key in ('action', 'image', 'future_state', 'reward', 'cont', 'value'):
+            for key in ('action', 'image', 'future_state', 'reward', 'cont', 'value', 'world_q'):
                 getattr(prediction, key).retain_grad()
             outputs.append(prediction)
 
         handle = model.register_forward_hook(hook, with_kwargs=True)
-        weights = dict(DEFAULT_LOSS_WEIGHTS, action_loss=0., q_loss=0.)
-        reward_window = RewardWindow(batch['reward_target'], alpha=.5, mode='linear_mse',
+        reward_window = RewardWindow(batch['reward_target'], alpha=.5,
                                      sample_mask=batch['current_loss_mask'])
-        with patch('wac.train.objectives.paired_td.action_mse_per_root', side_effect=AssertionError('no actor loss')):
-            loss, terms = weighted_step(model, batch, weights=weights, gamma=.99, reward_window=reward_window,
+        with patch('wac.train.losses.action_mse_per_root', side_effect=AssertionError('no actor loss')):
+            loss, terms = weighted_step(model, batch, gamma_step=.997, reward_window=reward_window,
                                         paired_window=PairedLossWindow([batch], device='cpu'), **training_kwargs())
         handle.remove()
         self.assertEqual(float(terms['action_loss']), 0)
-        self.assertEqual(float(terms['q_loss']), 0)
+        self.assertGreater(terms['q_loss'].item(), 0)
         optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-3, weight_decay=.01)
         loss.backward()
         prediction = outputs[-1]
         self.assertIsNone(prediction.action.grad)
-        for key in ('image', 'future_state', 'reward', 'cont', 'value'):
+        for key in ('image', 'future_state', 'reward', 'cont', 'value', 'world_q'):
             self.assertGreater(float(getattr(prediction, key).grad.abs().max()), 0, key)
-        self.assertEqual(float(prediction.value.grad[1].abs().max()), 0.)  # the successor V is a detached target
+        for scores in (prediction.value, prediction.world_q):
+            self.assertGreater(scores.grad[0].abs().sum().item(), 0.)
+            self.assertEqual(scores.grad[1].abs().sum().item(), 0.)
         self.assertGreater(float(model.txt_in.weight.grad.abs().max()), 0)  # the backbone is adapted
         optimizer.step()
         for name, p in model.named_parameters():
@@ -307,32 +245,42 @@ class WorldValueOnlyTests(unittest.TestCase):
 
 
 class PairedObjectiveTests(unittest.TestCase):
-    def step(self, batch, model, *, reward_alpha=.5, cont_alpha=None, weights=None):
+    def step(self, batch, model, *, reward_alpha=.5, cont_alpha=None):
+        validate_pairs(batch)
         torch.manual_seed(99)
-        reward_window = RewardWindow(batch['reward_target'], alpha=reward_alpha, mode='linear_mse',
+        reward_window = RewardWindow(batch['reward_target'], alpha=reward_alpha,
                                      sample_mask=batch['current_loss_mask'])
         cont_window = None
         if cont_alpha is not None:
             cont_window = ContinuationWindow(batch['cont'], sample_mask=continuation_mask(batch, 'cpu'),
                                              alpha=cont_alpha)
-        return weighted_step(model, batch, weights=weights, gamma=.99, reward_window=reward_window,
+        return weighted_step(model, batch, gamma_step=.997, reward_window=reward_window,
                              paired_window=PairedLossWindow([batch], device='cpu'), cont_window=cont_window,
                              **training_kwargs())
 
-    def test_td_target(self):
-        successor = torch.tensor([3., 4.], requires_grad=True)
-        target = td_target(torch.tensor([1., 0.]), torch.tensor([0., 1.]), successor)
-        torch.testing.assert_close(target, torch.tensor([1., 3.96]))
+    def test_step_cost_composes_and_clips_only_bootstrap_values(self):
+        successor = torch.tensor([.2, -.4, .997 ** 16 - 1, -2., -.9], requires_grad=True)
+        d = torch.tensor([16, 16, 16, 9, 0])
+        remaining = torch.tensor([29, 16, 32, -1, 0])
+        target = step_cost_target(successor, d, remaining, gamma_step=.997)
+        torch.testing.assert_close(target, torch.tensor([.997 ** 16 - 1] * 2 + [.997 ** 32 - 1, -1., 0.]))
         self.assertFalse(target.requires_grad)
+        with self.assertRaises(FloatingPointError):
+            step_cost_target(successor * float("inf"), d, remaining, gamma_step=.997)
 
-    def test_all_seven_terms_and_anchor_only_value_loss(self):
+    def test_rollout_actions_train_q_without_imitation(self):
         model, batch = paired_fixture()
         total, terms = self.step(batch, model)
         self.assertEqual(set(terms), {'action_loss', 'image_loss', 'future_state_loss', 'reward_loss', 'cont_loss',
                                       'value_loss', 'q_loss'})
         self.assertTrue(torch.isfinite(total))
         self.assertEqual(float(terms['action_loss']), 0.)  # rollout rows are never imitated
-        self.assertEqual(float(terms['q_loss']), 0.)
+        self.assertGreater(terms['q_loss'].item(), 0.)
+        changed = dict(batch, action=batch['action'].clone())
+        changed['action'][0].neg_()
+        _, other = self.step(changed, model)
+        self.assertFalse(torch.equal(terms['q_loss'], other['q_loss']))
+        torch.testing.assert_close(terms['value_loss'], other['value_loss'])
         with self.assertRaises(ValueError):
             self.step(dict(batch, reward_target=torch.tensor([[1.5], [.4]])), model)
 
@@ -340,7 +288,8 @@ class PairedObjectiveTests(unittest.TestCase):
         model, batch = paired_fixture()
         batch['reward_target'] = torch.tensor([[.2], [0.]])  # one Gaussian-support row, one zero row
         batch['cont'] = torch.tensor([[1.], [0.]])
-        batch['episode_success'] = torch.tensor([True, True])
+        batch['steps_to_completion'] = torch.tensor([16, 0])
+        batch['steps_to_endpoint'] = torch.tensor([16, 0])
         _, plain = self.step(batch, model, reward_alpha=None)
         _, reward_balanced = self.step(batch, model, reward_alpha=.25)
         _, cont_balanced = self.step(batch, model, reward_alpha=None, cont_alpha=.25)
@@ -353,9 +302,9 @@ class PairedObjectiveTests(unittest.TestCase):
         prediction = torch.tensor([-2., .001, .02, 1., 3.])[:, None].requires_grad_()
         error = (prediction - target).square()
         for alpha in (.5, .25):
-            window = RewardWindow(target, alpha=alpha, mode='linear_mse')
+            window = RewardWindow(target, alpha=alpha)
             expected = alpha * error[target > 0].mean() + (1 - alpha) * error[target == 0].mean()
             torch.testing.assert_close(window.loss(prediction, target), expected)
-            self.assertAlmostEqual(window.finish()['reward/loss'], float(expected), places=6)
-        torch.testing.assert_close(RewardWindow(target, alpha=None, mode='linear_mse').loss(prediction, target),
+            self.assertAlmostEqual(window.finish()['reward/loss'], float(expected.detach()), places=6)
+        torch.testing.assert_close(RewardWindow(target, alpha=None).loss(prediction, target),
                                    error.mean())

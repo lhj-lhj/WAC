@@ -1,97 +1,143 @@
-# WAC
+# WAC · World–Actor–Critic
 
-WAC trains an action policy, a world model and a value function for two manipulation benchmarks. Stage1 learns from expert demonstrations. Stage2 adapts the predictive components and value function on expert demonstrations and recorded policy rollouts. At inference, use the Stage1 actor directly or rank its proposals with a world model.
+WAC trains an actor, a world model and a critic together on **RoboTwin** and **DexJoCo**. The actor proposes 30 controls. The robot executes the first 16, observes the scene and replans.
 
-## Installation and inputs
+| Mode | How WAC chooses an action | Checkpoints |
+| --- | --- | --- |
+| **Direct** | Execute the first proposal. | Stage 1 actor |
+| **WM planning** | Predict each proposal’s next image and state after 16 controls. Pick the proposal with the highest endpoint value **V**. | Stage 1 actor and, optionally, a Stage 2 world model |
 
-Use Python 3.10 or newer with a CUDA-enabled PyTorch installation on Linux. From the repository root, install WAC into the environment that will run the corresponding commands.
+[Install](#install) · [Train from demonstrations](#stage-1-training) · [Run a policy](#run-a-policy) · [Adapt from rollouts](#stage-2-adaptation) · [Resume training](#checkpoints-and-resume)
 
-```bash
-python -m pip install -e '.[train,dexjoco]'
-```
+## Install
 
-For simulator inference, also install the benchmark simulator and its assets. The RoboTwin entry uses the RoboTwin 2.0 evaluation harness in the supplied checkout. The DexJoCo entry uses the native `dexjoco.tasks.CONFIG_MAPPING` API from simulator revision `8d23b0fab23b17a58c4b55f3942e17013aaf8267`.
-
-Set the paths in the four JSON presets to your prepared datasets and weights. Relative paths resolve from the JSON file containing them. The default layout under the repository root is:
-
-| Input | Contents |
-|---|---|
-| `weights/FLUX.2-klein-base-4B/` | `flux-2-klein-base-4b.safetensors` for Stage1 initialization; `text_encoder/` and `tokenizer/` for live language conditioning |
-| `weights/ae.safetensors` | Matching FLUX autoencoder for encoding simulator RGB |
-| `data/{robotwin,dexjoco}/expert/` | `meta/manifest.json`, `meta/stats.json` and referenced trajectories. RoboTwin uses joint-position arrays. DexJoCo uses indexed source Parquet rows and episode labels. |
-| `data/{robotwin,dexjoco}/expert_cache/` | Per-episode BF16 image latents under `images/` and language embeddings with attention masks under `text/` |
-| `data/robotwin/{rollouts/episodes,rollout_meta,rollout_cache}/` | Stage2 rollout vectors, `rollout_meta/manifest.json` with episode outcomes and asset paths, and rollout caches |
-| `data/dexjoco/rollouts/` | Stage2 `DATASET_COMPLETE.json`, indexed attempts containing `trajectory.npz`, and `cache/{images,text}/` |
-
-Inputs use the WAC prepared format. For the exact fields and shapes, the readers and small on-disk examples are in [the dataloaders](src/wac/dataloader/) and [the test fixtures](tests/data_fixtures.py). Model weights, prepared datasets and simulator assets are supplied separately.
-
-## Training
-
-| Preset | Training data | GPUs × local rows | Global rows | Updates |
-|---|---|---:|---:|---:|
-| RoboTwin Stage1 | Expert demonstrations, 50 tasks | 8 × 48 | 384 | 30,000 |
-| DexJoCo Stage1 | Expert demonstrations, 8 tasks | 8 × 32 | 256 | 10,000 |
-| RoboTwin Stage2 | Expert and policy rollout pairs | 8 × 48 | 384 | 10,000 |
-| DexJoCo Stage2 | Expert and policy rollout pairs | 8 × 32 | 256 | 10,000 |
-
-All four presets use one forward/backward batch per optimizer update on each rank. The retained Stage1 presets use a 16-control action chunk, world horizon and execution horizon. Each Stage2 update uses 36 expert and 156 rollout pairs for RoboTwin, or 24 expert and 104 rollout pairs for DexJoCo. Each pair contains an anchor and its successor. Stage2 uses image, future-state, reward, continuation and value losses, with zero action imitation weight. The V target accumulates discounted reward over the recorded interval and bootstraps from the paired successor except at successful termination. The action encoder and action head are frozen during this adaptation.
+Run these commands on Linux from the repository root or the unpacked source distribution. Use Python 3.10 or 3.11 and a CUDA build of PyTorch with BF16 support.
 
 ```bash
-# Stage1
-python scripts/train.py --config configs/stage1/robotwin.json --execute
-python scripts/train.py --config configs/stage1/dexjoco.json --execute
-
-# Stage2, initialized from the corresponding Stage1 checkpoint
-python scripts/train_posttrain.py --config configs/stage2/robotwin.json --execute
-python scripts/train_posttrain.py --config configs/stage2/dexjoco.json --execute
+python -m pip install -e '.[train,data,dexjoco]'
+BENCH=robotwin  # or dexjoco
+python scripts/train.py --config "configs/stage1/$BENCH.json"
 ```
 
-Omit `--execute` to inspect the resolved configuration. Add `--resume` to resume an existing run with its optimizer and RNG state. Stage1 and Stage2 write to separate `runs/<benchmark>/stage{1,2}/` directories. A completed training checkpoint is under `checkpoints/step_XXXXXX/` and has a `COMPLETE.json` marker. Stage2 accepts a different Stage1 checkpoint via `--weights`.
+Use the same `$BENCH` throughout. Without `--execute`, both training scripts only print the resolved configuration.
 
-## Direct and world-model planning
+Place the [FLUX.2-klein-base-4B files](https://huggingface.co/black-forest-labs/FLUX.2-klein-base-4B/tree/main) and the [FLUX.2 autoencoder](https://huggingface.co/black-forest-labs/FLUX.2-dev/tree/main) here, or edit the [Stage 1 paths](configs/stage1). Relative paths in a preset resolve from its JSON file.
 
-Direct samples one action chunk and executes its prefix. WM planning draws four chunks by default, predicts the next image latents and robot state for each at the execution horizon, and selects the highest predicted endpoint V. All candidates share the same initial world noise at a decision. Candidate zero uses the same actor RNG stream as Direct. Both modes observe the simulator again after the executed chunk. The commands below use the same Stage1 actor in both modes and use the adapted Stage2 model to plan.
+```text
+weights/
+├── FLUX.2-klein-base-4B/
+│   ├── flux-2-klein-base-4b.safetensors
+│   ├── text_encoder/
+│   └── tokenizer/
+└── ae.safetensors
+```
+
+For evaluation, install the simulator and its assets in the same environment as WAC. The `dexjoco` extra installs SciPy only.
+
+| Benchmark | Simulator revision | Expert data layout under `$DEMOS` |
+| --- | --- | --- |
+| RoboTwin | [RoboTwin 2.0 · ea8b211](https://github.com/RoboTwin-Platform/RoboTwin/tree/ea8b21121ebb3cd201ff5b3fe361944ac94eda3f) | [Clean and randomized demos](https://huggingface.co/datasets/TianxingChen/RoboTwin2.0) in `<task>/<split>/{data,instructions}/` |
+| DexJoCo | [DexJoCo · 8d23b0f](https://github.com/brave-eai/dexjoco/tree/8d23b0fab23b17a58c4b55f3942e17013aaf8267) | [LeRobot demos](https://huggingface.co/datasets/DexJoCo/DexJoCo-Datasets-LeRobot) in `<task>/{meta,data,videos}/` |
+
+## Stage 1 training
+
+Set `$DEMOS` to the extracted demonstrations for your benchmark. Include only the splits you want to train on.
+
+```bash
+DEMOS=/path/to/extracted/demos
+
+python scripts/prepare_data.py --config "configs/stage1/$BENCH.json" --source "$DEMOS"
+python scripts/train.py --config "configs/stage1/$BENCH.json" --execute
+```
+
+Preparation writes normalization statistics, image and text caches, and an episode manifest under `data/$BENCH/`. Keep DexJoCo's original Parquet files in place. If interrupted, rerun preparation with the same inputs. Use fresh directories for new data or encoders.
+
+| Preset | GPUs × rows per GPU | Global batch | Stage 1 updates | Stage 2 updates |
+| --- | ---: | ---: | ---: | ---: |
+| [RoboTwin](configs/stage1/robotwin.json) · 50 tasks | 8 × 48 | 384 | 30,000 | 10,000 |
+| [DexJoCo](configs/stage1/dexjoco.json) · 8 tasks | 8 × 32 | 256 | 10,000 | 10,000 |
+
+Each training pair uses two rows, one for the current observation and one for the endpoint up to 16 controls later. Neither stage accumulates gradients across batches.
+
+## Run a policy
+
+Each example runs one scene with a Stage 1 checkpoint from this codebase.
 
 ```bash
 AE=weights/ae.safetensors
 TEXT=weights/FLUX.2-klein-base-4B
-RT1=runs/robotwin/stage1/checkpoints/step_030000
-RT2=runs/robotwin/stage2/checkpoints/step_010000
-DJ1=runs/dexjoco/stage1/checkpoints/step_010000
-DJ2=runs/dexjoco/stage2/checkpoints/step_010000
-ROBOTWIN=/path/to/RoboTwin
-
-python scripts/infer_robotwin.py --simulator "$ROBOTWIN" --task hanging_mug \
-  --environment demo_clean --seed 0 --mode direct --actor "$RT1" --ae "$AE" --text "$TEXT"
-python scripts/infer_robotwin.py --simulator "$ROBOTWIN" --task hanging_mug \
-  --environment demo_clean --seed 0 --mode wm-planning --candidates 4 \
-  --actor "$RT1" --world "$RT2" --ae "$AE" --text "$TEXT"
-
-INSTRUCTION="Move the mouse to the purple mouse pad and click the left mouse button."
-python scripts/infer_dexjoco.py --task click_mouse --seed 0 --instruction "$INSTRUCTION" \
-  --mode direct --actor "$DJ1" --ae "$AE" --text "$TEXT"
-python scripts/infer_dexjoco.py --task click_mouse --seed 0 --instruction "$INSTRUCTION" \
-  --mode wm-planning --candidates 4 --actor "$DJ1" --world "$DJ2" --ae "$AE" --text "$TEXT"
 ```
 
-Both drivers use the same [actor sampler and endpoint-V planner](src/wac/inference/planning.py). Their observation and action formats match their respective training readers.
+**RoboTwin** generates the instruction. With `--seed 0`, the simulator checks scenes starting at 100000 and skips invalid ones. Use `demo_randomized` for randomized scenes.
 
-| Benchmark | Visual input (height × width) | State and executed action |
-|---|---|---|
-| RoboTwin | Encode one 288 × 256 mosaic. Head on top, left and right wrist below. 288 tokens. | 14-D absolute joint targets, left arm and gripper followed by right arm and gripper. Expert labels come from the next measured joint position. |
-| DexJoCo | Encode each 256 × 256 view separately in primary, right-wrist, left-wrist order. 768 slots; a single-arm task masks the last 256. | Per arm, 23 state coordinates (XYZ, quaternion, 16 hand joints) and 22 absolute action targets (XYZ, rotation vector, 16 hand joints). Right arm first. Single-arm inference masks the left arm and executes 22 coordinates. |
+```bash
+ROBOTWIN=/path/to/RoboTwin
+python scripts/infer_robotwin.py --simulator "$ROBOTWIN" --task hanging_mug \
+  --environment demo_clean --seed 0 --episodes 1 --mode direct \
+  --actor runs/robotwin/stage1/checkpoints/step_030000 --ae "$AE" --text "$TEXT"
+```
 
-RoboTwin uses its harness's episode selection, instructions and success checks. Use `--environment demo_randomized` for randomized scenes. DexJoCo runs a single seeded episode synchronously, with a default limit of 1,200 control frames.
+**DexJoCo** takes a task instruction and uses the supplied scene seed. Add `--randomize` for randomized cameras.
 
-Use checkpoints with embedded training configuration and `normalization_stats.json`. Both modes read per-coordinate state and action statistics from the checkpoint. Actions passed to the simulator use the actor's inverse transform. A separate world model uses its own state and action statistics; when these differ, proposals are converted through native action units before world prediction. The benchmark, language context length and executed prediction horizon must match. Omit `--world` to use a single jointly trained checkpoint.
+```bash
+python scripts/infer_dexjoco.py --task fold_glasses --instruction "Fold the glasses." \
+  --seed 0 --episodes 1 --mode direct \
+  --actor runs/dexjoco/stage1/checkpoints/step_010000 --ae "$AE" --text "$TEXT"
+```
 
-### External policy interface
+**WM planning** uses the same command and actor. Replace `--mode direct` with one of these options.
 
-Either driver accepts `--mode your_package.module:factory` for a separately installed policy. The factory receives `profile`, `actor`, `world`, `ae`, `text`, `candidates` and `device` as keyword arguments. Its [policy interface](src/wac/inference/interface.py) has two methods:
+| World model | Flags |
+| --- | --- |
+| Stage 1 | `--mode wm-planning --candidates 4` |
+| Adapted in Stage 2 | `--mode wm-planning --candidates 4 --world "runs/$BENCH/stage2/checkpoints/step_010000"` |
 
-* `reset(seed)` starts an episode.
-* `predict(task, instruction, state, views)` returns the native action chunk to execute, the selected candidate index, and optional scores. RoboTwin supplies RGB views named `head`, `left` and `right`. DexJoCo supplies the native camera keys for that task.
+For paired runs, keep the task, environment, seed, episode count and candidate count fixed. Both modes default to four candidates and a 1,200-control limit.
 
-## Third-party notices
+Use `--workers 2` to share one policy across two simulator processes. Add `--results runs/eval.json` to save scores and resume interrupted runs. Use a fresh results file per task, environment, mode and checkpoint.
 
-The vendored FLUX.2 backbone and autoencoder are covered by [the FLUX.2 code license](licenses/FLUX2-LICENSE). The flow scheduler and expert blocks incorporate ImageWAM code covered by [the ImageWAM license](licenses/ImageWAM-LICENSE). The license for the WAC authors' own code is pending selection.
+## Stage 2 adaptation
+
+1. In each task's Direct command, replace `--episodes 1` with `--episodes 25 --record "recordings/$BENCH/clean"`. Use a separate directory for randomized scenes.
+2. Keep successes and failures. The default sampler needs at least one success across the selected tasks. The [DexJoCo preset](configs/stage2/dexjoco.json) requires recordings for all eight tasks.
+3. Preparation checks task coverage and success labels before building caches. If this check fails, add the missing recordings and retry. Once preparation finishes, use fresh output and cache directories for a different collection.
+
+```bash
+python scripts/prepare_data.py --rollouts --config "configs/stage2/$BENCH.json" \
+  --source "recordings/$BENCH"
+python scripts/train_posttrain.py --config "configs/stage2/$BENCH.json" --execute
+```
+
+Stage 2 draws **3/16** of its pairs from experts and **13/16** from rollouts. It disables action imitation, freezes the action encoder and head, and updates the shared representation, world model, V and Q.
+
+## Checkpoints and resume
+
+Both stages save every 1,000 updates under `runs/<benchmark>/<stage>/checkpoints/`. Stage 1 keeps the latest two checkpoints. Stage 2 keeps all scheduled checkpoints.
+
+- **Training.** To pause at step 1,500, add `--stop-step 1500`. Replace it with `--resume` to continue from the latest complete checkpoint. Keep the entire run directory and initialization files. Only resume trusted runs.
+- **Inference.** Keep `model.safetensors`, `metadata.json` and `normalization_stats.json` together. The actor and world model each use their own normalization and denoising settings.
+
+<details>
+<summary>Model inputs and learning targets</summary>
+
+| Benchmark | Camera input | State and action |
+| --- | --- | --- |
+| RoboTwin | One 288 × 256 image (H × W) with the head view above both wrists | 14 joint and gripper coordinates. Expert actions use the next joint positions. |
+| DexJoCo | Separate 256 × 256 views for the primary camera and each active wrist | 23 state and 22 action coordinates per arm. Single-arm tasks mask the left arm. |
+
+The [reward target](src/wac/dataloader/rewards.py) is a Gaussian that peaks at success and extends 48 frames back. Failed trajectories have zero reward. [V and Q](src/wac/train/losses.py) share a discounted step-cost target with γ = 0.997 per control. Success ends the bootstrap. A timeout retains it. [WM planning](src/wac/inference/planning.py) ranks proposals by endpoint V.
+
+</details>
+
+## Development
+
+```bash
+python -m pip install -e '.[dev]'
+python -m pytest -q
+```
+
+Both simulators use the same [policy interface](src/wac/inference/interface.py). To plug in an external policy, pass `--mode your_package.module:factory`.
+
+## Licensing
+
+The WAC authors' license is pending. Third-party code retains the [FLUX.2](licenses/FLUX2-LICENSE) and [ImageWAM](licenses/ImageWAM-LICENSE) licenses.

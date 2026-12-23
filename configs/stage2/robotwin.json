@@ -11,16 +11,6 @@
     "expert_text_cache": "../../data/robotwin/expert_cache"
   },
   "objective": {
-    "world_value_only": true,
-    "gamma_step": 0.99,
-    "reward_smoothing": {
-      "kind": "pre_success_gaussian",
-      "sigma_frames": 16.0,
-      "window_frames": 48,
-      "normalization": "episode_sum_one"
-    },
-    "reward_head_init": "preserve",
-    "reward_balance_alpha": 0.5,
     "cont_balance_alpha": 0.5,
     "loss_weights": {
       "action_loss": 0.0,
@@ -28,7 +18,8 @@
       "future_state_loss": 0.4,
       "reward_loss": 0.1,
       "cont_loss": 0.1,
-      "value_loss": 0.1
+      "value_loss": 0.1,
+      "q_loss": 0.1
     }
   },
   "optimization": {

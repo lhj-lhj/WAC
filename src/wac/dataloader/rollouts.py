@@ -2,8 +2,7 @@
 
 A successful T-action episode supplies T+1 starts; a failed episode supplies T (its final
 observation is a chunk endpoint only). Partial chunks keep their final-observation targets
-and continuation labels. Adaptation batches and the real roots of imagination share these
-sampling rules.
+and continuation labels.
 """
 
 from __future__ import annotations
@@ -11,11 +10,58 @@ from __future__ import annotations
 import bisect
 import math
 
+import numpy as np
 import torch
 from torch.utils.data import Dataset, default_collate
 
-from wac.dataloader.paired import annotate_pair, check_pair_observations, validate_pairs
+from wac.dataloader import WORLD_HORIZON
+from wac.dataloader.paired import annotate_pair, validate_pairs
 from wac.dataloader.rewards import label_reward, validate_smoothing
+
+
+class TaskSelection:
+    """Restrict a frame source to selected tasks, preserving its original IDs."""
+    def __init__(self, source, tasks):
+        tasks = tuple(tasks)
+        source.open()
+        known = getattr(source, 'tasks', None)
+        if known is None:
+            from wac.dataloader.dexjoco import TASKS as known
+        if not tasks or len(set(tasks)) != len(tasks) or not set(tasks).issubset(known):
+            raise ValueError('Invalid explicit training task selection')
+        self.source = source
+        self.tasks = tasks
+        selected = [i for i, r in enumerate(source.records) if r.task in tasks]
+        self.records = [source.records[i] for i in selected]
+        if {r.task for r in self.records} != set(tasks):
+            raise ValueError('Training pool lacks a selected task')
+        lengths = np.asarray([r.length for r in self.records], dtype=np.int64)
+        self.episode_stops = np.cumsum(lengths)
+        self.episode_starts = self.episode_stops - lengths
+        self.original_starts = np.asarray([source.episode_starts[i] for i in selected])
+        self.cache_dir = source.cache_dir
+        if hasattr(source, 'task_ids'):
+            self.task_ids = source.task_ids
+        outcomes = getattr(source, 'stage2_verified_outcomes', None)
+        if outcomes is not None:
+            self.stage2_verified_outcomes = [outcomes[i] for i in selected]
+
+    def open(self):
+        return self
+
+    @property
+    def normalization_stats(self):
+        return self.source.normalization_stats
+
+    def __len__(self):
+        return int(self.episode_stops[-1])
+
+    def __getitem__(self, index):
+        if not 0 <= index < len(self):
+            raise IndexError(index)
+        episode = bisect.bisect_right(self.episode_stops, index)
+        original = int(self.original_starts[episode] + index - self.episode_starts[episode])
+        return self.source[original]
 
 
 def real_sources(base, *, eval_dataset, include_tasks=None, robotwin=None):
@@ -25,16 +71,20 @@ def real_sources(base, *, eval_dataset, include_tasks=None, robotwin=None):
     restricts both sources to some tasks. ``robotwin`` holds the further RoboTwin locations
     (``eval_cache``, ``dataset_meta``, ``expert_text_cache``).
     """
-    if base.data.dataset_profile == "robotwin50":
-        from wac.dataloader.rollout_robotwin import robotwin_sources
-        return robotwin_sources(base, eval_dataset=eval_dataset, include_tasks=include_tasks, **robotwin)
-    from wac.dataloader.dexjoco import MixedDexJoCoDataset
-    from wac.dataloader.rollout_dexjoco import DexJoCoRolloutDataset
-    from wac.dataloader.task_selection import TaskSelection
     paths = base.paths
-    options = dict(stats_path=str(paths.dataset / "meta/stats.json"), context_tokens=base.data.context_tokens)
-    expert = MixedDexJoCoDataset(str(paths.dataset), cache_dir=str(paths.cache), **options)
-    evaluation = DexJoCoRolloutDataset(str(eval_dataset), **options)
+    stats = paths.dataset / "meta/stats.json"
+    options = dict(context_tokens=base.data.context_tokens, chunk_horizon=base.data.chunk_horizon)
+    if base.data.dataset_profile == "robotwin50":
+        from wac.dataloader.robotwin import RoboTwinFrames
+        expert = RoboTwinFrames(paths.dataset, paths.cache, stats, expert=True,
+                                text_cache=robotwin["expert_text_cache"], **options)
+        evaluation = RoboTwinFrames(eval_dataset, robotwin["eval_cache"], stats, expert=False,
+                                    metadata=robotwin["dataset_meta"], **options)
+    else:
+        from wac.dataloader.dexjoco import DexJoCoRolloutDataset, MixedDexJoCoDataset
+        expert = MixedDexJoCoDataset(str(paths.dataset), cache_dir=str(paths.cache),
+                                     stats_path=str(stats), **options)
+        evaluation = DexJoCoRolloutDataset(str(eval_dataset), stats_path=str(stats), **options)
     if include_tasks is not None:
         expert, evaluation = TaskSelection(expert, include_tasks), TaskSelection(evaluation, include_tasks)
     return expert, evaluation
@@ -44,14 +94,14 @@ class RealTransitions(Dataset):
     """Expert demos (source 0) and policy rollouts (source 1) as current-frame records.
 
     Rewards are per-frame labels (optionally Gaussian-smoothed); action imitation is
-    expert-only. ``world_value_only`` adaptation relabels rewards in a subclass. The rollout
+    disabled for policy rollouts. The rollout
     source must expose ``stage2_verified_outcomes``, the recorded success of every episode.
     """
 
-    def __init__(self, expert, evaluation, *, horizon=16, reward_smoothing=None):
+    def __init__(self, expert, evaluation, *, horizon=WORLD_HORIZON, reward_smoothing=None):
         self.reward_smoothing = validate_smoothing(reward_smoothing)
-        if horizon != 16:
-            raise ValueError('DexJoCo requires horizon16')
+        if horizon != WORLD_HORIZON:
+            raise ValueError('Both benchmarks use 16-step transitions')
         self.sources = (expert, evaluation)
         self.horizon = horizon
         for source in self.sources:
@@ -101,11 +151,8 @@ class RealTransitions(Dataset):
         endpoint = min(current + self.horizon, int(source.episode_stops[episode]) - 1)
         return source_id, episode, current, endpoint
 
-    def _observation(self, source_id, episode, index, *, reward_window=None):
-        """Read any observed frame, including failed terminal target-only rows.
-
-        ``reward_window`` is the reward interval length of a paired successor; frame rewards ignore it.
-        """
+    def _observation(self, source_id, episode, index):
+        """Read any observed frame, including failed terminal target-only rows."""
         source = self.sources[source_id]
         sample = dict(source[index])
         successful = source_id == 0 or source.stage2_verified_outcomes[episode]
@@ -127,8 +174,7 @@ class RealTransitions(Dataset):
     def __getitem__(self, index):
         source, episode, current, endpoint = self._locate(index)
         sample = self._observation(source, episode, current)
-        following = self._observation(source, episode, endpoint, reward_window=endpoint-current)
-        check_pair_observations(sample, following)
+        following = self._observation(source, episode, endpoint)
         sample['endpoint_reward'] = following['reward_target'].reshape(())
         sample['endpoint_cont'] = following['cont'].reshape(())
         if 'reward_raw' in following:
@@ -139,130 +185,80 @@ class RealTransitions(Dataset):
         """The ``[anchor, successor]`` rows of a current frame and its chunk endpoint (:mod:`wac.dataloader.paired`)."""
         source, episode, current, endpoint = self._locate(index)
         anchor = self._observation(source, episode, current)
-        following = self._observation(source, episode, endpoint, reward_window=endpoint-current)
-        check_pair_observations(anchor, following)
+        following = self._observation(source, episode, endpoint)
         successful = bool(anchor['episode_success'])
-        final = int(following['frame_index']) == int(self.sources[source].records[episode].length) - 1
+        length = int(self.sources[source].records[episode].length)
+        final = int(following['frame_index']) == length - 1
         return [annotate_pair(row, anchor=index, successor=role,
-                    endpoint_frame=int(following['frame_index']), source=source,
+                    endpoint_frame=int(following['frame_index']), episode_length=length, source=source,
                     successful=successful, current_valid=not (role and final and not successful))
                 for role, row in ((False, anchor), (True, following))]
 
 
-class BalancedFrames:
-    """Exact source quotas; rank-specific, checkpointable frame-uniform RNG.
+class WorldValueTransitions(RealTransitions):
+    """No Stage2 action imitation, including on expert demonstrations."""
 
-    The caller owns sampling (no prefetched DataLoader RNG to lose on resume).
-    """
-    def __init__(self, dataset, *, seed=42, rank=0, world_size=1, terminal_fraction=0.):
+    def _observation(self, source_id, episode, index):
+        sample = super()._observation(source_id, episode, index)
+        sample["action_loss_mask"] = torch.zeros_like(sample["action_loss_mask"])
+        return sample
+
+
+class WorldValuePairedFrames:
+    """3/16 expert pairs globally, rotating indivisible per-rank quotas across updates."""
+
+    def __init__(self, dataset, *, seed=42, rank=0, world_size=8, terminal_fraction=.02):
         self.dataset = dataset
         self.generator = torch.Generator().manual_seed(seed + 100003 * rank)
         self.rank, self.world_size = rank, world_size
         self.terminal_fraction = terminal_fraction
         self.draws = 0
-        if not 0 <= terminal_fraction < 1 or not 0 <= rank < world_size:
+        if not 0 <= terminal_fraction <= .5 or not 0 <= rank < world_size:
             raise ValueError('Invalid terminal quota/shard')
 
     def sample_indices(self, count):
-        if count < 2 or count % 2:
-            raise ValueError('Balanced batch requires an even sample count')
-        n, m = self.dataset.source_lengths
-        quota = math.ceil(count * self.world_size * self.terminal_fraction)
-        # Split the GLOBAL quota across sources, rotating an odd remainder;
-        # then rotate shard ownership. Global256 => 3 expert + 3 eval starts.
-        source_quotas = [quota // 2, quota // 2]
-        source_quotas[self.draws % 2] += quota % 2
+        if count not in (16, 24) or self.world_size != 8:
+            raise ValueError('Expected 8 ranks with 16 or 24 pairs per rank')
+        expert_length, eval_length = self.dataset.source_lengths
+        total_pairs = self.world_size * count
+        expert_pairs = total_pairs * 3 // 16
+        terminal_pairs = math.ceil(2 * total_pairs * self.terminal_fraction)
+        expert_terminals = (terminal_pairs * 3 + 8) // 16
+        # Rotate rollout remainders onto the complementary ranks.
+        eval_offset = expert_pairs % self.world_size or 1
         pieces = []
-        for source, (length, offset) in enumerate(((n, 0), (m, n))):
-            q = source_quotas[source]
-            rotated_rank = (self.rank - self.draws - source) % self.world_size
-            local_quota = q // self.world_size + int(rotated_rank < q % self.world_size)
-            if local_quota > count // 2:
-                raise ValueError('Terminal quota exceeds source minibatch')
-            uniform = torch.randint(length, (count//2-local_quota,), generator=self.generator)
-            if local_quota:
+        sources = (
+            (expert_length, 0, expert_pairs, expert_terminals, 0),
+            (eval_length, expert_length, total_pairs - expert_pairs, terminal_pairs - expert_terminals, eval_offset),
+        )
+        for source, (length, offset, global_count, terminals_needed, first_rank) in enumerate(sources):
+            owner = (self.rank - self.draws - first_rank) % self.world_size
+            local_count = global_count // self.world_size + int(owner < global_count % self.world_size)
+            forced = terminals_needed // self.world_size + int(owner < terminals_needed % self.world_size)
+            ids = torch.randint(length, (local_count - forced,), generator=self.generator)
+            if forced:
                 terminals = self.dataset.terminal_indices[source]
                 if not len(terminals):
-                    raise ValueError('Terminal quota requires successful episodes in each source')
-                forced = terminals[torch.randint(len(terminals), (local_quota,), generator=self.generator)]
-                uniform = torch.cat((forced, uniform))
-            pieces.append(offset + uniform)
+                    raise ValueError('Missing successful terminal anchors')
+                chosen = terminals[torch.randint(len(terminals), (forced,), generator=self.generator)]
+                ids = torch.cat((chosen, ids))
+            pieces.append(offset + ids)
         ids = torch.cat(pieces)
         ids = ids[torch.randperm(count, generator=self.generator)]
         self.draws += 1
         return ids
 
     def sample(self, count):
-        ids = self.sample_indices(count)
-        return default_collate([self.dataset[int(i)] for i in ids])
+        if count % 2:
+            raise ValueError("Expected complete pairs")
+        anchors = self.sample_indices(count // 2)
+        batch = default_collate([row for index in anchors.tolist() for row in self.dataset.pair(index)])
+        validate_pairs(batch)
+        return batch
 
     def state_dict(self):
         return {'generator': self.generator.get_state(), 'draws': self.draws}
 
     def load_state_dict(self, state):
         self.generator.set_state(state['generator'])
-        self.draws = state.get('draws', 0)
-
-
-class TaskBalancedFrames(BalancedFrames):
-    """Equal expert/eval and task quotas; frame-uniform within each stratum."""
-    def __init__(self, dataset, *, tasks, seed=42, rank=0, world_size=1):
-        super().__init__(dataset, seed=seed, rank=rank, world_size=world_size, terminal_fraction=0.)
-        self.tasks = tuple(tasks)
-        if not self.tasks or len(set(self.tasks)) != len(self.tasks):
-            raise ValueError('Need distinct explicit tasks')
-        self.pools = []
-        offset = 0
-        for source_id, source in enumerate(dataset.sources):
-            intervals = {task: [] for task in self.tasks}
-            previous = 0
-            for record, stop in zip(source.records, dataset.current_stops[source_id]):
-                if record.task not in intervals:
-                    raise ValueError('Unexpected task in root pool')
-                if stop > previous:
-                    intervals[record.task].append((offset + previous, stop - previous))
-                previous = stop
-            for task in self.tasks:
-                spans = intervals[task]
-                if not spans:
-                    raise ValueError('Missing eligible source/task roots: '+task)
-                lengths = torch.tensor([n for _, n in spans], dtype=torch.long)
-                ends = lengths.cumsum(0)
-                starts = ends - lengths
-                origins = torch.tensor([i for i, _ in spans], dtype=torch.long)
-                self.pools.append((source_id, task, origins, starts, ends))
-            offset += dataset.source_lengths[source_id]
-
-    def sample_indices(self, count):
-        strata = 2 * len(self.tasks)
-        if count < strata or count % strata:
-            raise ValueError('Root count must divide equally over sources and tasks')
-        quota = count // strata
-        pieces = []
-        for _, _, origins, starts, ends in self.pools:
-            ids = torch.randint(int(ends[-1]), (quota,), generator=self.generator)
-            episodes = torch.searchsorted(ends, ids, right=True)
-            pieces.append(origins[episodes] + ids - starts[episodes])
-        ids = torch.cat(pieces)
-        ids = ids[torch.randperm(count, generator=self.generator)]
-        self.draws += 1
-        return ids
-
-
-class PairedFrames(BalancedFrames):
-    """128 source-balanced anchors become256 adjacent physical rows.
-
-    Keep the configured physical-batch terminal quota on anchors (six per256).
-    Source balancing gives64 expert pairs +64 eval pairs per global256. Failed
-    terminal successors remain target-only; they are never sampled as anchors.
-    """
-    def __init__(self, dataset, *, terminal_fraction=.02, **kwargs):
-        super().__init__(dataset, terminal_fraction=2*terminal_fraction, **kwargs)
-
-    def sample(self, count):
-        if count < 4 or count % 4:
-            raise ValueError('Source-balanced paired local windows require a multiple of four rows')
-        anchors = self.sample_indices(count // 2)
-        batch = default_collate([row for index in anchors.tolist() for row in self.dataset.pair(index)])
-        validate_pairs(batch)
-        return batch
+        self.draws = state['draws']

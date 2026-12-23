@@ -6,7 +6,6 @@ One encoder per image profile turns the pixels of :mod:`wac.dataloader.images` i
 
 from __future__ import annotations
 
-from threading import RLock
 from pathlib import Path
 
 import torch
@@ -14,6 +13,11 @@ from torch import Tensor, nn
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from einops import rearrange
+from flux2.autoencoder import AutoEncoder, AutoEncoderParams
+from safetensors.torch import load_file
+
+from wac.dataloader.dexjoco import cameras, dual
+from wac.dataloader.images import VIEW_KEYS, build_dexjoco_vae_input, build_g3_vae_input
 
 
 # FLUX.2-klein Qwen3 conditioning concatenates these three hidden layers.
@@ -70,7 +74,25 @@ class TextEmbedder(nn.Module):
         return rearrange(hidden, "b c l d -> b l (c d)"), attention_mask.bool()
 
 
-_VAE_LOCK = RLock()
+def load_vae(path, device):
+    vae = AutoEncoder(AutoEncoderParams())
+    vae.load_state_dict(load_file(str(path)), strict=True)
+    return vae.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+
+
+def encode_views(vae, profile, task, views):
+    """Encode live or recorded cameras with exactly the same layout and padding."""
+    if profile == "robotwin50":
+        mosaic = dict(zip(VIEW_KEYS, (views["head"], views["left"], views["right"])))
+        return encode_g3_image_tokens(vae, build_g3_vae_input(mosaic))
+
+    mapping = cameras(task, randomized="random_camera" in views)
+    named = {key: views[name] for key, name in mapping.items()}
+    pixels = build_dexjoco_vae_input(named, keys=tuple(mapping))
+    tokens = encode_multiview_image_tokens(vae, pixels)
+    if not dual(task):
+        tokens = torch.cat((tokens, torch.zeros_like(tokens[:, :256])), dim=1)
+    return tokens
 
 
 @torch.inference_mode()
@@ -81,8 +103,7 @@ def encode_g3_image_tokens(vae, images: Tensor) -> Tensor:
         raise ValueError("g3 image encoding requires eval-mode BF16 AE")
     if images.ndim != 4 or tuple(images.shape[1:]) != (3, 288, 256):
         raise ValueError("Expected g3 pixels [N,3,288,256]")
-    with _VAE_LOCK:
-        latents = vae.encode(images.to(device=parameter.device, dtype=parameter.dtype))
+    latents = vae.encode(images.to(device=parameter.device, dtype=parameter.dtype))
     tokens = latents.flatten(2).transpose(1, 2).contiguous()
     if tuple(tokens.shape[1:]) != (288, 128):
         raise ValueError(f"Unexpected official AE token grid: {tuple(tokens.shape)}")
@@ -98,8 +119,7 @@ def encode_multiview_image_tokens(vae, images: Tensor) -> Tensor:
     if images.ndim != 5 or images.shape[1] not in (2,3) or tuple(images.shape[2:]) != (3,256,256):
         raise ValueError("Expected [N,2-or-3,3,256,256] physical camera pixels")
     count, views = images.shape[:2]
-    with _VAE_LOCK:
-        latents = vae.encode(images.reshape(count*views,3,256,256).to(parameter))
+    latents = vae.encode(images.reshape(count*views,3,256,256).to(parameter))
     if tuple(latents.shape) != (count*views,128,16,16):
         raise ValueError(f"Unexpected per-camera official AE grid: {tuple(latents.shape)}")
     tokens = latents.flatten(2).transpose(1,2).contiguous().reshape(count,256*views,128)

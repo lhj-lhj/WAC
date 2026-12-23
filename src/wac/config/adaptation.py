@@ -13,18 +13,88 @@ line. Unknown keys are rejected; ``extends`` and ``_notes`` work as in the pretr
 
 from __future__ import annotations
 
+import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
+from typing import Any
 
-from wac.config.posttrain import (
-    build_sections, check_keys, check_run, dump_stage_config, optional_path, read_stage_config, resolve_base,
+from wac.config.io import read_config, section
+from wac.config.pretrain import (
+    TrainConfig,
+    dump_config as dump_pretrain,
+    load_config as load_pretrain,
+    parse_config as parse_pretrain,
 )
-from wac.config.pretrain import TrainConfig
 
-LOSSES = ("action_loss", "image_loss", "future_state_loss", "reward_loss", "cont_loss", "value_loss")
-DEFAULT_LOSS_WEIGHTS = dict(action_loss=1., image_loss=.5, future_state_loss=.4, reward_loss=.1, cont_loss=.1,
-                            value_loss=.1)
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def resolve_base(payload: dict) -> tuple[Path, TrainConfig]:
+    """The pretraining config a stage builds on.
+
+    ``base_config`` is a path relative to the repository root, or absolute. A resolved stage
+    config additionally embeds the typed pretraining config as ``base``; it then wins, so a
+    launched run never depends on later edits of the file.
+    """
+    if "base_config" not in payload:
+        raise ValueError("A stage config names its pretraining config in base_config")
+    path = Path(payload["base_config"])
+    path = path if path.is_absolute() else ROOT / path
+    base = parse_pretrain(payload["base"]) if payload.get("base") is not None else load_pretrain(path)
+    return path, base
+
+
+def build_sections(payload: dict, classes: dict[str, type], *, name: str) -> dict[str, Any]:
+    """Typed sections of a stage config; a section may be omitted when all its fields have defaults."""
+    return {key: section(_tuples(payload.get(key, {}), cls), f"{name}.{key}", cls) for key, cls in classes.items()}
+
+
+def _tuples(values: Any, cls: type) -> Any:
+    """JSON arrays become tuples for the sequence-typed fields of ``cls``."""
+    if not isinstance(values, dict):
+        return values
+    sequences = {f.name for f in fields(cls) if "tuple" in str(f.type)}
+    return {key: tuple(value) if key in sequences and isinstance(value, list) else value
+            for key, value in values.items()}
+
+
+def optional_path(payload: dict, key: str) -> Path | None:
+    value = payload.get(key)
+    return None if value is None else Path(value)
+
+
+def check_keys(payload: dict, allowed: set[str], *, name: str) -> None:
+    unknown = set(payload) - allowed
+    if unknown:
+        raise ValueError(f"{name}: unknown keys {sorted(unknown)}")
+
+
+def check_batching(gpus: tuple, microbatch: int, global_batch: int) -> None:
+    if not gpus or len(set(gpus)) != len(gpus) or min(gpus) < 0:
+        raise ValueError("Specify distinct GPU IDs")
+    if microbatch < 1 or global_batch % (len(gpus) * microbatch):
+        raise ValueError("global_batch must be divisible by GPUs * microbatch")
+
+
+def check_run(optimization) -> None:
+    """Validate the settings every stage's optimization section has."""
+    o = optimization
+    check_batching(o.gpus, o.microbatch, o.global_batch)
+    if min(o.max_steps, o.checkpoint_interval, o.seed) < 1 or o.max_grad_norm <= 0:
+        raise ValueError("Invalid step, checkpoint, seed or gradient-clip setting")
+    if o.checkpoint_keep is not None and o.checkpoint_keep < 1:
+        raise ValueError("checkpoint_keep must be positive, or null to keep every checkpoint")
+    if any(type(step) is not int or not 0 < step <= o.max_steps for step in o.protected_checkpoint_steps):
+        raise ValueError("protected_checkpoint_steps must be optimizer steps of this run")
+    if o.log_with not in (None, "wandb") or o.tracker_mode not in ("offline", "online"):
+        raise ValueError("log_with is null or 'wandb'; tracker_mode is 'offline' or 'online'")
+    if not (len(o.betas) == 2 and 0 <= min(o.betas) and max(o.betas) < 1 and o.eps > 0 and o.weight_decay >= 0):
+        raise ValueError("Invalid AdamW settings")
+
+
+DEFAULT_LOSS_WEIGHTS = dict(action_loss=0., image_loss=.5, future_state_loss=.4, reward_loss=.1, cont_loss=.1,
+                            value_loss=.1, q_loss=.1)
 WORLD_VALUE_RANKS = 8
 
 
@@ -40,26 +110,10 @@ class Data:
 
 @dataclass(frozen=True)
 class Objective:
-    reward_smoothing: dict                          # Gaussian reward targets, see wac.dataloader.rewards
-    # Adapt only the world model and V with endpoint-discounted chunk rewards; the actor is not imitated.
-    world_value_only: bool = False
-    gamma_step: float | None = None                 # world_value_only: discount per control step
-    td_gamma: float | None = None                   # frame rewards: discount between a row and its chunk endpoint
-    reward_head_init: str = "preserve"              # keep the learned reward readout, or "zero" it
-    reward_balance_alpha: float | None = None       # class balance of the reward loss (null: plain mean)
+    """Stage2 always inherits the Stage1 reward definition, balance and per-step TD discount."""
+
     cont_balance_alpha: float | None = None         # class balance of the continuation loss
     loss_weights: dict = field(default_factory=lambda: dict(DEFAULT_LOSS_WEIGHTS))
-
-    @property
-    def reward_aggregation(self) -> str:
-        return "endpoint_discounted_chunk" if self.world_value_only else "frame"
-
-    @property
-    def discount(self) -> float:
-        """Discount of the paired TD target: per control step (world/value-only) or per chunk."""
-        if self.world_value_only:
-            return self.gamma_step
-        return 0.99 if self.td_gamma is None else self.td_gamma
 
 
 @dataclass(frozen=True)
@@ -101,39 +155,35 @@ class AdaptationConfig:
     test_only: bool = False                         # label of a validation run
 
     def __post_init__(self) -> None:
-        from wac.dataloader.rewards import validate_smoothing
         d, obj, o = self.data, self.objective, self.optimization
         check_run(o)
         robotwin = self.base.data.dataset_profile == "robotwin50"
-        if not 0 <= d.terminal_fraction < 1:
+        if not 0 <= d.terminal_fraction <= .5:
             raise ValueError("Invalid terminal_fraction")
         extras = (d.eval_cache, d.dataset_meta, d.expert_text_cache)
-        if robotwin and (None in extras or not obj.world_value_only):
-            raise ValueError("RoboTwin adaptation is world/value-only and needs eval_cache, dataset_meta "
+        if robotwin and None in extras:
+            raise ValueError("RoboTwin adaptation needs eval_cache, dataset_meta "
                              "and expert_text_cache")
         if not robotwin and any(x is not None for x in extras):
             raise ValueError("eval_cache, dataset_meta and expert_text_cache are RoboTwin settings")
-        if validate_smoothing(obj.reward_smoothing) is None:
-            raise ValueError("Adaptation predicts Gaussian linear-MSE rewards: set objective.reward_smoothing")
-        if obj.reward_head_init not in ("preserve", "zero"):
-            raise ValueError("reward_head_init must be 'preserve' or 'zero'")
-        for alpha in (obj.reward_balance_alpha, obj.cont_balance_alpha):
-            if alpha is not None and not 0 <= alpha <= 1:
-                raise ValueError("Balance alphas must be null or in [0, 1]")
+        targets = self.base.objectives
+        if (targets.td.mode != "step_cost" or targets.reward_prediction_mode != "linear_mse"
+                or targets.loss_weights["value_loss"] <= 0 or targets.loss_weights["reward_loss"] <= 0):
+            raise ValueError("Stage2 requires a Stage1 frame reward head and step_cost V")
+        if targets.loss_weights["q_loss"] <= 0:
+            raise ValueError("Stage2 requires a Stage1 world Q head")
+        if obj.cont_balance_alpha is not None and not 0 <= obj.cont_balance_alpha <= 1:
+            raise ValueError("cont_balance_alpha must be null or in [0, 1]")
         weights = obj.loss_weights
-        if set(weights) != set(LOSSES) or not all(math.isfinite(w) and w >= 0 for w in weights.values()):
-            raise ValueError(f"loss_weights must give finite nonnegative values for exactly {sorted(LOSSES)}")
-        if obj.world_value_only:
-            if obj.gamma_step is None or not 0 < obj.gamma_step <= 1 or obj.td_gamma is not None:
-                raise ValueError("world_value_only discounts per control step: set gamma_step, not td_gamma")
-            if weights["action_loss"] != 0 or obj.reward_head_init != "preserve":
-                raise ValueError("world_value_only has no action loss and preserves the reward readout")
-            allowed_rows = (32, 48) if robotwin else (32,)
-            if len(o.gpus) != WORLD_VALUE_RANKS or o.microbatch * o.accumulation not in allowed_rows:
-                raise ValueError(f"world_value_only is sampled for {WORLD_VALUE_RANKS} GPUs x "
-                                 f"{' or '.join(map(str, allowed_rows))} rows per optimizer step")
-        elif obj.gamma_step is not None or (obj.td_gamma is not None and not 0 < obj.td_gamma <= 1):
-            raise ValueError("Frame-reward adaptation discounts per chunk: set td_gamma in (0, 1], not gamma_step")
+        if weights.keys() != DEFAULT_LOSS_WEIGHTS.keys() or not all(
+                type(w) in (int, float) and math.isfinite(w) and w >= 0 for w in weights.values()):
+            raise ValueError(f"Expected finite nonnegative loss weights for {sorted(DEFAULT_LOSS_WEIGHTS)}")
+        if weights["action_loss"] != 0 or weights["value_loss"] <= 0 or weights["q_loss"] <= 0:
+            raise ValueError("Stage2 requires positive value_loss and q_loss with action_loss set to zero")
+        allowed_rows = (32, 48) if robotwin else (32,)
+        if len(o.gpus) != WORLD_VALUE_RANKS or o.microbatch * o.accumulation not in allowed_rows:
+            raise ValueError(f"Stage2 is sampled for {WORLD_VALUE_RANKS} GPUs x "
+                             f"{' or '.join(map(str, allowed_rows))} rows per optimizer step")
         if o.microbatch % 2 or (o.microbatch * o.accumulation) % 4:
             raise ValueError("Paired rows need an even microbatch and a per-GPU batch divisible by four")
         if not (0 < o.lr_floor <= o.lr and o.warmup_steps >= 0):
@@ -167,7 +217,7 @@ def parse_config(payload: dict) -> AdaptationConfig:
 
 
 def load_config(path: str | Path) -> AdaptationConfig:
-    payload = read_stage_config(path)
+    payload = {k: v for k, v in read_config(path).items() if not k.startswith("_")}
     directory = Path(path).resolve().parent
     for values, keys in ((payload, ("base_config", "weights", "eval_dataset", "output")),
                          (payload.get("data", {}), ("dataset_meta", "expert_text_cache", "eval_cache"))):
@@ -179,4 +229,6 @@ def load_config(path: str | Path) -> AdaptationConfig:
 
 def dump_config(config: AdaptationConfig) -> dict:
     """JSON-serializable, fully resolved form; ``parse_config`` reads it back."""
-    return dump_stage_config(config)
+    values = asdict(config)
+    values["base"] = dump_pretrain(config.base)
+    return json.loads(json.dumps(values, default=str))

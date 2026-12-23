@@ -23,7 +23,7 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 
 PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
-GAUSSIAN = dict(kind="pre_success_gaussian", sigma_frames=16.0, window_frames=48, normalization="episode_sum_one")
+GAUSSIAN = dict(kind="pre_success_gaussian", sigma_frames=16.0, window_frames=48, normalization="peak_one")
 
 
 # ---------------------------------------------------------------------------------------- values
@@ -275,29 +275,44 @@ def train_config(base: str, fixture: SimpleNamespace, **sections):
     return parse_config(payload)
 
 
+def reader(config, variant):
+    from wac.dataloader import build_dataset
+    from wac.dataloader.dexjoco import MixedDexJoCoDataset, PairedMixedDexJoCoDataset
+    from wac.dataloader.robotwin import PairedRoboTwinDataset
+    robotwin = config.data.dataset_profile == "robotwin50"
+    paired = robotwin or variant.startswith("paired_")
+    gaussian = variant.endswith("gaussian")
+    if paired and gaussian:
+        return build_dataset(config)
+    cls = PairedRoboTwinDataset if robotwin else PairedMixedDexJoCoDataset if paired else MixedDexJoCoDataset
+    p = config.paths
+    dataset = cls(str(p.dataset), cache_dir=str(p.cache), stats_path=str(p.dataset / "meta/stats.json"),
+                  context_tokens=config.data.context_tokens, reward_smoothing=GAUSSIAN if gaussian else None)
+    dataset.open()
+    return dataset
+
+
 class Bench:
-    """Datasets and samplers of one fixture, built through the production entry points and cached."""
+    """Exercise the paired training loader and compare it to the underlying frame reader."""
 
-    def __init__(self, fixture: SimpleNamespace, base: str, variants: dict[str, dict]) -> None:
-        self.fixture, self.base, self.variants = fixture, base, variants
-        self._datasets: dict[str, object] = {}
-
-    def config(self, variant: str, **sections):
-        merged = {name: dict(values) for name, values in self.variants[variant].items()}
-        for name, values in sections.items():
-            merged[name] = {**merged.get(name, {}), **values}
-        return train_config(self.base, self.fixture, **merged)
+    def __init__(self, fixture, base, settings):
+        self.fixture, self.base, self.settings = fixture, base, settings
+        self._datasets = {}
 
     def dataset(self, variant: str):
-        from wac.dataloader import build_dataset
         if variant not in self._datasets:
-            self._datasets[variant] = build_dataset(self.config(variant))
+            config = train_config(self.base, self.fixture, **self.settings)
+            self._datasets[variant] = reader(config, variant)
         return self._datasets[variant]
 
     def sampler(self, variant: str, *, seed: int, gpus: int, microbatch: int, global_batch: int, **data):
         from wac.dataloader import build_sampler
-        config = self.config(variant, data=data, optimization=dict(
-            seed=seed, gpus=list(range(gpus)), microbatch=microbatch, global_batch=global_batch))
+        from wac.dataloader.sampling import TerminalFrameSampler
+        config = train_config(self.base, self.fixture, data={**self.settings["data"], **data},
+                              optimization=dict(seed=seed, gpus=list(range(gpus)), microbatch=microbatch,
+                                                global_batch=global_batch))
+        if self.base == "dexjoco.json" and not variant.startswith("paired_"):
+            return TerminalFrameSampler(self.dataset(variant), seed=seed, global_batch=global_batch, **data)
         return build_sampler(config, self.dataset(variant), ranks=gpus)
 
     def index(self, episode: int, frame: int) -> int:
@@ -306,7 +321,7 @@ class Bench:
 
 
 # ---------------------------------------------------------------------------------------- fingerprints
-ROW_FACTS = ("reward_target", "cont", "reward_raw", "reward_frame_target", "reward_window", "td_anchor", "pair_id",
+ROW_FACTS = ("reward_target", "cont", "reward_raw", "steps_to_endpoint", "steps_to_completion", "td_anchor", "pair_id",
              "pair_endpoint_frame")
 
 
@@ -376,12 +391,14 @@ def zscore(value: np.ndarray, block: dict) -> np.ndarray:
 
 
 def gaussian_reward(frame: int, length: int) -> float:
-    """``GAUSSIAN`` written out: a unit-mass half Gaussian ending at the successful last frame."""
-    last = length - 1
-    weights = [math.exp(-0.5 * (distance / 16.0) ** 2) for distance in range(min(last, 48) + 1)]
-    return weights[last - frame] / math.fsum(weights) if last - frame <= 48 else 0.0
+    """Independent frame label for a successful trajectory, including the window boundary."""
+    remaining = length - 1 - frame
+    return math.exp(-remaining ** 2 / 512.) if remaining <= 48 else 0.0
 
 
-def chunk_reward(frame: int, length: int, window: int) -> float:
-    """Undiscounted sum of the Gaussian frame rewards over the ``window`` frames ending at ``frame``."""
-    return min(1.0, math.fsum(gaussian_reward(index, length) for index in range(frame - window + 1, frame + 1)))
+def check_pair_observations(anchor: dict, successor: dict) -> None:
+    """Check that the successor row is exactly the future observation of the anchor row."""
+    if (int(anchor["episode_id"]) != int(successor["episode_id"])
+            or not torch.equal(anchor["future_state"], successor["state"])
+            or not torch.equal(anchor["future_latents"], successor["current_latents"])):
+        raise ValueError("Pair crosses an episode or mismatches the certified endpoint")

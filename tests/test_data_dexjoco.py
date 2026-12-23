@@ -23,37 +23,19 @@ from torch.utils.data import default_collate
 
 import data_fixtures as fx
 from data_goldens import DEXJOCO as GOLDEN
-from wac.dataloader import build_dataset
 from wac.dataloader.base import FeatureNormalizer
-from wac.dataloader.paired import PairIndex, check_pair_observations, validate_pairs
+from data_fixtures import check_pair_observations
+from wac.dataloader.paired import PairIndex, validate_pairs
 
-LOSSES = dict(image_loss=0.5, action_loss=1.0, future_state_loss=0.4, reward_loss=0.1, cont_loss=0.1)
 DATA = dict(terminal_fraction=0.02, context_tokens=76)
 OPTIMIZATION = dict(seed=42, gpus=list(range(8)), microbatch=32, global_batch=256)
 
 
-def objectives(*, paired: bool, smoothing: bool, aggregation: str = "frame") -> dict:
-    reward = dict(mode="linear_mse", smoothing=fx.GAUSSIAN) if smoothing else dict(mode="bce")
-    return dict(loss_weights=dict(LOSSES, value_loss=0.1, q_loss=0.0) if paired else LOSSES,
-                td=dict(mode="reward_bootstrap", discount_per_pair=.99) if paired else dict(mode="off"),
-                reward=dict(reward, aggregation=aggregation))
-
-
-def variant(**reward) -> dict:
-    return dict(data=DATA, optimization=OPTIMIZATION, objectives=objectives(**reward))
-
-
-VARIANTS = {
-    "labels": variant(paired=False, smoothing=False),                       # sealed binary labels
-    "gaussian": variant(paired=False, smoothing=True),                      # Gaussian frame targets
-    "chunk": variant(paired=False, smoothing=True, aggregation="endpoint_chunk_sum"),
-    "paired_labels": variant(paired=True, smoothing=False),
-    "paired_gaussian": variant(paired=True, smoothing=True),                # the production Stage1 setting
-    "paired_chunk": variant(paired=True, smoothing=True, aggregation="endpoint_chunk_sum"),
-}
+SETTINGS = dict(data=DATA, optimization=OPTIMIZATION)
+VARIANTS = ("labels", "gaussian", "paired_labels", "paired_gaussian")
 PAIRED = tuple(name for name in VARIANTS if name.startswith("paired"))
 # name -> (episode, frame). Episode 0 has 70 frames (last = 69), so frames < 21 lie before the 48-frame
-# Gaussian window, 53 is the last frame with a complete 16-step chunk and 60 has a 9-step tail.
+# Gaussian window, 53 is the last frame with a full 16-step world target and 60 has a 9-step tail.
 FRAMES = {
     "single/start": (0, 0), "single/before_window": (0, 5), "single/middle": (0, 30),
     "single/last_full_chunk": (0, 53), "single/tail": (0, 60), "single/last": (0, 69),
@@ -82,7 +64,7 @@ def stream_steps(sampler) -> list[int]:
 
 
 def make_bench(root: Path) -> fx.Bench:
-    return fx.Bench(fx.build_dexjoco(root), "dexjoco.json", VARIANTS)
+    return fx.Bench(fx.build_dexjoco(root), "dexjoco.json", SETTINGS)
 
 
 def read_row(bench: fx.Bench, case: str) -> dict:
@@ -104,9 +86,7 @@ def collect(bench: fx.Bench) -> dict:
 
 @pytest.fixture(scope="module")
 def bench(tmp_path_factory):
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("DEXRSI_LANGUAGE_CACHE_ROOT", raising=False)
-        yield make_bench(tmp_path_factory.mktemp("dexjoco"))
+    return make_bench(tmp_path_factory.mktemp("dexjoco"))
 
 
 # ------------------------------------------------------------------------------------------ goldens
@@ -175,7 +155,7 @@ def expected_observation(fixture, episode: int, frame: int) -> dict:
     length = fixture.rows[episode]["length"]
     last = length - 1
     endpoint = min(frame + 16, last)
-    steps = frame + np.arange(16)
+    steps = frame + np.arange(30)
     state_mask, action_mask = np.arange(46) < (46 if bimanual else 23), np.arange(44) < (44 if bimanual else 22)
     state = fx.zscore(state, fx.moments(46, 1, zero_std_at=5)) * state_mask
     action = fx.zscore(action, fx.moments(44, 2, zero_std_at=9)) * action_mask
@@ -191,7 +171,7 @@ def expected_observation(fixture, episode: int, frame: int) -> dict:
         state_dim_mask=torch.from_numpy(state_mask), action_dim_mask=torch.from_numpy(action_mask),
         image_token_mask=torch.arange(768) < (768 if bimanual else 512),
         action_loss_mask=torch.tensor(1.0), cont_loss_mask=torch.tensor(1.0), is_play=torch.tensor(False),
-        chunk_horizon=torch.tensor(16), world_horizon=torch.tensor(16),
+        chunk_horizon=torch.tensor(30), world_horizon=torch.tensor(16),
         task_id=torch.tensor(fx.DEXJOCO_NINE_TASKS.index(fixture.rows[episode]["task"])),
         episode_id=torch.tensor(episode), frame_index=torch.tensor(frame))
 
@@ -215,24 +195,18 @@ def test_reward_targets_only_relabel_the_reward(bench, frame):
     episode, index = FRAMES[frame]
     length = bench.fixture.rows[episode]["length"]
     flat = bench.index(episode, index)
-    labels, gaussian, chunk = (bench.dataset(name)[flat] for name in ("labels", "gaussian", "chunk"))
-    for row in (gaussian, chunk):
-        fx.assert_same(row, {key: value for key, value in labels.items() if key != "reward_target"})
-        assert torch.equal(row["reward_raw"], labels["reward_target"])
+    labels, gaussian = (bench.dataset(name)[flat] for name in ("labels", "gaussian"))
+    fx.assert_same(gaussian, {key: value for key, value in labels.items() if key != "reward_target"})
+    assert torch.equal(gaussian["reward_raw"], labels["reward_target"])
     assert float(gaussian["reward_target"]) == pytest.approx(fx.gaussian_reward(index, length), abs=1e-7)
     assert set(gaussian) == set(labels) | {"reward_raw"}
-    # A chunk target sums the rewards of the (up to) 16 frames that led to this observation.
-    assert int(chunk["reward_window"]) == min(16, index)
-    assert float(chunk["reward_target"]) == pytest.approx(fx.chunk_reward(index, length, min(16, index)), abs=1e-7)
-    assert torch.equal(chunk["reward_frame_target"], gaussian["reward_target"])
-    assert set(chunk) == set(gaussian) | {"reward_window", "reward_frame_target"}
 
 
-def test_gaussian_targets_sum_to_one_per_episode(bench):
+def test_gaussian_peak_is_one_even_in_short_episodes(bench):
     for episode in (0, 1, 2):
         length = bench.fixture.rows[episode]["length"]
         rows = [bench.dataset("gaussian")[bench.index(episode, frame)] for frame in range(length)]
-        assert sum(float(row["reward_target"]) for row in rows) == pytest.approx(1.0, abs=1e-6)
+        assert float(rows[-1]["reward_target"]) == 1.0
         assert sum(float(row["reward_target"]) > 0 for row in rows) == min(length, 49)
 
 
@@ -247,18 +221,15 @@ def test_pair_is_the_anchor_frame_and_its_chunk_endpoint(bench, name, frame):
     anchor, successor = paired[PairIndex(flat, False)], paired[PairIndex(flat, True)]
     check_pair_observations(anchor, successor)
     validate_pairs(default_collate([anchor, successor]))
-    # Both members are ordinary frame rows; only the successor of a chunk-reward pair is relabelled.
     fx.assert_same(anchor, frames[flat])
-    relabelled = ("reward_target", "reward_window") if name == "paired_chunk" else ()
-    fx.assert_same(successor, {key: value for key, value in frames[bench.index(episode, endpoint)].items()
-                            if key not in relabelled})
+    fx.assert_same(successor, frames[bench.index(episode, endpoint)])
     for row, is_anchor in ((anchor, True), (successor, False)):
         fx.assert_same(row, dict(td_anchor=torch.tensor(is_anchor), pair_id=torch.tensor(flat),
                               pair_endpoint_frame=torch.tensor(endpoint), source_id=torch.tensor(0),
                               episode_success=torch.tensor(True), current_loss_mask=torch.tensor(True)))
-    if name == "paired_chunk":      # reward of the transition anchor -> endpoint: exactly the frames in between
-        assert int(successor["reward_window"]) == endpoint - index
-        assert float(successor["reward_target"]) == pytest.approx(fx.chunk_reward(endpoint, length, endpoint - index), abs=1e-7)
+        remaining = length - 1 - (index if is_anchor else endpoint)
+        assert int(row["steps_to_endpoint"]) == min(16, remaining)
+        assert int(row["steps_to_completion"]) == remaining
 
 
 def test_dataset_reopens_after_close_and_serves_many_episodes(bench):
@@ -273,15 +244,11 @@ def test_dataset_reopens_after_close_and_serves_many_episodes(bench):
 
 
 # ------------------------------------------------------------------------------------------ tasks and statistics
-def test_nine_task_dataset_shares_the_task_ids(tmp_path):
-    """The first mixed release had a ninth task; ``task_id`` is the index in that nine-task list."""
+def test_exclude_episodes_outside_the_eight_task_benchmark(tmp_path):
+    """The shared statistics file may list nine tasks, but the episode pool must use the eight-task view."""
     fixture = fx.build_dexjoco(tmp_path, tasks=fx.DEXJOCO_NINE_TASKS, probes={800: 3})
-    dataset = build_dataset(fx.train_config("dexjoco.json", fixture, **VARIANTS["labels"]))
-    assert len(dataset.records) == 900 and dataset.records[800].task == "bimanual_unlock_ipad"
-    row = dataset[fixture.starts[800] + 1]
-    assert int(row["task_id"]) == 8 and int(row["episode_id"]) == 800
-    fx.assert_same(row, expected_observation(fixture, 800, 1))
-    assert fx.DEXJOCO_NINE_TASKS[:8] == fx.DEXJOCO_TASKS       # the eight-task view keeps these ids
+    with pytest.raises(ValueError, match="Unadmitted task: bimanual_unlock_ipad"):
+        fx.reader(fx.train_config("dexjoco.json", fixture, **SETTINGS), "labels").open()
 
 
 def test_normalization_stats_rebuild_the_normalizer(bench):
@@ -294,12 +261,13 @@ def test_normalization_stats_rebuild_the_normalizer(bench):
     rebuilt = FeatureNormalizer.from_payload(json.loads(json.dumps(entry)))       # as saved with a checkpoint
     state, action, _ = native_vectors(bench.fixture, 500)
     row = bench.dataset("labels")[bench.index(500, 20)]
+    commands = action[np.minimum(np.arange(20, 50), len(action) - 2)]
     assert torch.equal(row["state"], torch.from_numpy(rebuilt.normalize_state(state[20])))
-    assert torch.equal(row["action"], torch.from_numpy(rebuilt.normalize_action(action[20:36])))
+    assert torch.equal(row["action"], torch.from_numpy(rebuilt.normalize_action(commands)))
     restored = rebuilt.denormalize_action(row["action"])
-    kept = fx.zscore(action[20:36], fx.moments(44, 2, zero_std_at=9))
+    kept = fx.zscore(commands, fx.moments(44, 2, zero_std_at=9))
     unclipped = torch.from_numpy(np.abs(kept) < 5)
-    assert torch.allclose(restored[unclipped], torch.from_numpy(action[20:36])[unclipped], atol=1e-5)
+    assert torch.allclose(restored[unclipped], torch.from_numpy(commands)[unclipped], atol=1e-5)
 
 
 def test_open_logs_the_inventory(bench, caplog):
@@ -321,17 +289,8 @@ def link_cache(fixture, cache: Path, *, images=(), text=()) -> Path:
 
 def dataset_with(fixture, *, dataset=None, cache=None, name="labels", **sections):
     source = SimpleNamespace(dataset=dataset or fixture.dataset, cache=cache or fixture.cache)
-    merged = {**VARIANTS[name], **{key: {**VARIANTS[name].get(key, {}), **value} for key, value in sections.items()}}
-    return build_dataset(fx.train_config("dexjoco.json", source, **merged))
-
-
-def test_language_cache_root_can_be_redirected(bench, tmp_path, monkeypatch):
-    """``DEXRSI_LANGUAGE_CACHE_ROOT`` points the per-episode language cache at another root."""
-    fx.write_language(tmp_path / "text/episode_000002.pt", seed=999, valid_tokens=11)
-    monkeypatch.setenv("DEXRSI_LANGUAGE_CACHE_ROOT", str(tmp_path))
-    row = dataset_with(bench.fixture)[bench.index(2, 0)]
-    assert torch.equal(row["context"], torch.from_numpy(fx.pattern((512, 7680), 999)).to(torch.bfloat16)[:76])
-    assert int(row["context_mask"].sum()) == 11
+    merged = {**SETTINGS, **{key: {**SETTINGS.get(key, {}), **value} for key, value in sections.items()}}
+    return fx.reader(fx.train_config("dexjoco.json", source, **merged), name)
 
 
 def test_missing_and_malformed_caches_are_named(bench, tmp_path):

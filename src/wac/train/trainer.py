@@ -1,19 +1,6 @@
 """Step-based distributed training loop on Accelerate (DeepSpeed ZeRO-2 on multi-GPU).
 
-The engine owns what every training stage needs: device / precision setup, the
-optimizer-step loop with gradient accumulation and clipping, metrics, and
-committed checkpoints with exact resume (weights, optimizer, scheduler, RNG,
-per-rank state and the data-stream position). A stage is a subclass:
-
-* A supervised stage (pretraining, rollout adaptation) supplies ``build_*`` and
-  ``forward_step``; the default ``update`` runs one accumulation window.
-
-A checkpoint is one directory per saved step, ``<output>/checkpoints/step_XXXXXX``, in the
-format of :mod:`wac.train.utils.checkpointing`: weights, the stage's metadata, the
-normalization statistics of its data, and the resume state. It is resumable only once its
-completion marker exists; the marker is written last, after every rank has finished writing
-and the payload has been flushed. A resume requires the statistics of the checkpoint to be
-those of the run's dataset.
+Both stages share one paired forward, global loss denominators and a resumable optimizer loop.
 """
 
 from __future__ import annotations
@@ -21,7 +8,6 @@ from __future__ import annotations
 import datetime
 import json
 import logging
-import os
 import re
 import shutil
 import time
@@ -37,10 +23,21 @@ from torch import Tensor
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader, Dataset
 
-from wac.dataloader.sampling import RankBatches, StepSampler
-from wac.train.utils.checkpointing import (
-    COMPLETE_FILE, WEIGHTS_FILE, plain, read_normalization_stats, write_checkpoint,
+from wac.checkpoint import (
+    COMPLETE_FILE,
+    WEIGHTS_FILE,
+    commit_checkpoint,
+    plain,
+    read_metadata,
+    read_normalization_stats,
+    resume_files,
+    write_checkpoint,
 )
+from wac.dataloader.paired import validate_pairs
+from wac.dataloader.sampling import RankBatches, StepSampler
+from wac.model.inference import image_geometry
+from wac.train.forward import paired_losses
+from wac.train.losses import ContinuationWindow, PairedLossWindow, RewardWindow, continuation_mask
 
 _DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, None: torch.float32, "no": torch.float32}
 
@@ -68,9 +65,9 @@ class Trainer:
     # Checkpoint layout: <output>/<checkpoint_folder>/<directory matching checkpoint_pattern>.
     checkpoint_folder = "checkpoints"
     checkpoint_pattern = re.compile(r"step_(?P<step>\d{6})$")
-    complete_marker = COMPLETE_FILE
     metrics_file = "metrics.jsonl"
-    loss_weights: dict[str, float] = {}
+    save_sampler = False
+    loss_weights: dict[str, float]
 
     def __init__(self, *, output: str | Path, max_steps: int, microbatch: int, accumulation: int = 1,
                  mixed_precision: str | None = "bf16", max_grad_norm: float | None = None, seed: int = 42,
@@ -104,7 +101,9 @@ class Trainer:
         self.step = 0                                  # completed optimizer steps
         self.dataset = self.sampler = self.model = self.optimizer = self.scheduler = None
         self._batches = None
-        self._totals: dict[str, list[float]] = {}
+        self._totals = {}
+        self._logged_batches = 0
+        self.missing_reward_updates = self.missing_cont_updates = 0
         log_path = None
         if self.is_main_process:
             self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -147,10 +146,10 @@ class Trainer:
         """Called once after the model and optimizer are wrapped, before any resume."""
 
     # ---- one optimizer step
-    collate = staticmethod(torch.utils.data.default_collate)
-
-    def prepare_batch(self, batch: dict) -> dict[str, Tensor]:
-        """Prepare a collated batch before moving its tensors to the rank's device."""
+    @staticmethod
+    def collate(rows):
+        batch = torch.utils.data.default_collate(rows)
+        validate_pairs(batch)
         return batch
 
     def window(self) -> list[dict[str, Tensor]]:
@@ -158,19 +157,45 @@ class Trainer:
         if self._batches is None:
             self._batches = iter(self._dataloader())
         return [{key: value.to(self.device, non_blocking=True)
-                 for key, value in self.prepare_batch(next(self._batches)).items()}
+                 for key, value in next(self._batches).items()}
                 for _ in range(self.accumulation)]
 
     def begin_update(self, window: list[dict]) -> None:
-        """Called with all microbatches of the step before their forward passes."""
+        """Class counts for balanced reward / continuation losses span the whole optimizer step."""
+        obj = self.objectives
+        def gather(key):
+            return torch.cat([batch[key].to(self.device).reshape(-1) for batch in window])
 
-    def forward_step(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Return the named, unweighted losses of one microbatch."""
-        raise NotImplementedError
+        self._paired_window = PairedLossWindow(window, device=self.device, accumulation=self.accumulation)
+        self._reward_window = RewardWindow(
+            gather("reward_target"), alpha=obj.reward_balance_alpha, accumulation=self.accumulation,
+            sample_mask=gather("current_loss_mask"))
+        self._cont_window = None
+        if self.cont_balance is not None:
+            self._cont_window = ContinuationWindow(
+                gather("cont"), sample_mask=torch.cat([continuation_mask(batch, self.device) for batch in window]),
+                alpha=self.cont_balance, accumulation=self.accumulation)
 
     def end_update(self) -> dict[str, float]:
-        """Metrics of the optimizer step that just finished."""
-        return {}
+        metrics = self._reward_window.finish()
+        self.missing_reward_updates += self._reward_window.missing
+        metrics["reward/missing_class_updates"] = self.missing_reward_updates
+        if self._cont_window is not None:
+            metrics.update(self._cont_window.finish())
+            self.missing_cont_updates += self._cont_window.missing
+            metrics["cont/missing_class_updates"] = self.missing_cont_updates
+        metrics.update(self._paired_window.metrics())
+        return metrics
+
+    def forward_step(self, batch: dict) -> dict[str, Tensor]:
+        weights = self.loss_weights
+        return paired_losses(
+            self.model, batch, action_scheduler=self.action_scheduler, video_scheduler=self.video_scheduler,
+            world_horizon=self.raw_model.world_horizon, gamma_step=self.objectives.td.discount,
+            reward_window=self._reward_window,
+            cont_window=self._cont_window, paired_window=self._paired_window,
+            compute_action_loss=weights["action_loss"] > 0, train_world_q=weights["q_loss"] > 0,
+            cont_enabled=weights["cont_loss"] > 0, **image_geometry(batch, self.raw_model.image_layout))
 
     def update(self) -> dict[str, float] | None:
         """Run optimizer step ``self.step`` and return its metrics. Supervised default."""
@@ -183,7 +208,8 @@ class Trainer:
 
     # ---- checkpoints
     def checkpoint_due(self, step: int) -> bool:
-        return step % self.checkpoint_interval == 0 or step == self.max_steps or step in self.protected_steps
+        return (step % self.checkpoint_interval == 0 or step in self.protected_steps
+                or step in (self.stop_step, self.max_steps))
 
     def checkpoint_dir(self, step: int) -> Path:
         return self.model_dir / f"step_{step:06d}"
@@ -205,23 +231,23 @@ class Trainer:
         return load_file(str(directory / WEIGHTS_FILE), device="cpu")
 
     def check_checkpoint(self, directory: Path) -> None:
-        """Raise unless this run may resume the committed checkpoint: its data must be normalized the same way."""
+        """Check the training contract before any rank restores weights or optimizer state."""
+        saved = read_metadata(directory)
+        for key, expected in plain(self.checkpoint_metadata()).items():
+            if key not in saved or saved[key] != expected:
+                raise ValueError(f"Cannot resume {directory}: checkpoint {key} does not match this run")
         if read_normalization_stats(directory) != plain(self.normalization_stats()):
             raise ValueError(f"Normalization statistics of {directory} differ from those of this run's dataset")
 
-    def rank_state(self) -> dict | None:
-        """State owned by this rank (e.g. a sampler position); saved as ``rank_<r>.pt``."""
-        return None
-
-    def load_rank_state(self, state: dict) -> None:
-        raise NotImplementedError
-
     def state_dict(self) -> dict:
         """State shared by all ranks, saved once."""
-        return {"step": self.step}
+        return dict(step=self.step, missing_reward_updates=self.missing_reward_updates,
+                    missing_cont_updates=self.missing_cont_updates)
 
     def load_state_dict(self, state: dict) -> None:
         self.step = int(state["step"])
+        self.missing_reward_updates = state["missing_reward_updates"]
+        self.missing_cont_updates = state["missing_cont_updates"]
 
     def save_payload(self, directory: Path) -> None:
         """Write model, optimizer, scheduler and RNG state. Called on every rank."""
@@ -282,13 +308,12 @@ class Trainer:
     def raw_model(self) -> torch.nn.Module:
         return self.accelerator.unwrap_model(self.model, keep_torch_compile=False)
 
-    def mean_across_ranks(self, values: dict[str, float]) -> dict[str, float]:
-        """Average per-rank scalars over all ranks (keys must be identical on every rank)."""
-        if self.ranks == 1:
-            return dict(values)
-        keys = sorted(values)
-        tensor = torch.tensor([float(values[key]) for key in keys], device=self.device, dtype=torch.float64)
-        return dict(zip(keys, self.accelerator.reduce(tensor, reduction="mean").tolist()))
+    def mean_across_ranks(self, values: dict) -> dict[str, float]:
+        """One collective and one host transfer per logging interval."""
+        packed = torch.stack([torch.as_tensor(v, dtype=torch.float64, device=self.device) for v in values.values()])
+        if self.ranks > 1:
+            packed = self.accelerator.reduce(packed, reduction="mean")
+        return dict(zip(values, packed.tolist()))
 
     # ================================================================== setup
     def prepare(self) -> None:
@@ -336,7 +361,7 @@ class Trainer:
         while self.step < last:
             self.step += 1
             metrics = dict(self.update() or {})
-            if self.step % self.log_interval == 0:
+            if self.step % self.log_interval == 0 or self.step == last:
                 metrics.update(self.interval_metrics())
             if metrics:
                 self.log_metrics(metrics, self.step)
@@ -349,21 +374,19 @@ class Trainer:
         self.accelerator.end_training()
 
     def total_loss(self, losses: dict[str, Tensor]) -> Tensor:
-        """Weighted sum for backward; records rank-averaged unweighted terms for logging."""
-        reduced = {name: value.mean() for name, value in losses.items()}
-        for name, value in reduced.items():
-            total = self._totals.setdefault(name, [0.0, 0])
-            total[0] += float(self.accelerator.gather(value.detach()).mean())
-            total[1] += 1
-        return sum(value * float(self.loss_weights[name]) for name, value in reduced.items())
+        """Accumulate detached logging scalars locally without synchronizing every term."""
+        self._logged_batches += 1
+        for name, value in losses.items():
+            self._totals[name] = self._totals.get(name, 0) + value.detach().double()
+        return sum(value * self.loss_weights[name] for name, value in losses.items())
 
-    def backward(self, loss: Tensor, *, before_step: Callable[[], None] | None = None) -> None:
-        """Backward pass and, at the accumulation boundary, the optimizer and scheduler step.
+    def take_losses(self) -> dict[str, Tensor]:
+        count, self._logged_batches = self._logged_batches, 0
+        losses = {name: total / count for name, total in self._totals.items()}
+        self._totals.clear()
+        return losses
 
-        Call inside ``self.accelerator.accumulate(self.model)``. ``before_step`` runs after the
-        last backward of the window and before clipping and the optimizer step, e.g. to add
-        externally computed gradients.
-        """
+    def backward(self, loss: Tensor) -> None:
         invalid = (~torch.isfinite(loss.detach()).all()).to(torch.int32)
         if self.ranks > 1:
             invalid = self.accelerator.reduce(invalid, reduction="sum")
@@ -371,24 +394,11 @@ class Trainer:
             raise FloatingPointError("Nonfinite loss; restore the last complete checkpoint")
         boundary = self.accelerator.sync_gradients
         norm = None
-        if self.deepspeed is not None:
-            if before_step is None:
-                self.accelerator.backward(loss)
-            else:
-                # Same calls as Accelerate's DeepSpeed backward, with the hook before the ZeRO step
-                # (which clips, updates and zeroes the accumulated gradients).
-                self.model.set_gradient_accumulation_boundary(is_boundary=boundary)
-                self.model.backward(loss)
-                if boundary:
-                    before_step()
-                    self.model.step()
-            if boundary:
+        self.accelerator.backward(loss)
+        if boundary:
+            if self.deepspeed is not None:
                 norm = self.model.get_global_grad_norm()
-        else:
-            self.accelerator.backward(loss)
-            if boundary and before_step is not None:
-                before_step()
-            if boundary and self.max_grad_norm is not None:
+            elif self.max_grad_norm is not None:
                 norm = self.accelerator.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
         self.optimizer.step()
         self.scheduler.step()
@@ -405,11 +415,11 @@ class Trainer:
 
     def interval_metrics(self) -> dict[str, float]:
         """Window means of the losses, learning rates and throughput since the last interval."""
-        losses = {name: total / count for name, (total, count) in self._totals.items()}
-        self._totals.clear()
+        updates = self._logged_batches / self.accumulation
+        losses = self.mean_across_ranks(self.take_losses())
         now = time.time()
         elapsed, self._tic = max(now - self._tic, 1e-9), now
-        rate = self.log_interval / elapsed
+        rate = updates / elapsed
         lrs = self.learning_rates()
         metrics = self.metrics(losses) if losses else {}
         metrics.update({f"train/lr_{name}": value for name, value in lrs.items()})
@@ -440,46 +450,40 @@ class Trainer:
         match = self.checkpoint_pattern.fullmatch(path.name)
         return int(match["step"]) if match and path.is_dir() and not path.is_symlink() else None
 
+    def _resume_files(self, directory: Path) -> dict[str, int]:
+        return resume_files(directory, self.ranks, deepspeed=self.deepspeed is not None, sampler=self.save_sampler)
+
     def is_complete(self, path: Path) -> bool:
         step = self._checkpoint_step(path)
-        try:
-            payload = json.loads((path / self.complete_marker).read_text())
-        except (OSError, ValueError):
+        if step is None:
             return False
-        return bool(step is not None and isinstance(payload, dict) and payload.get("step") == step
-                    and all(p.stat().st_size > 0 for p in path.rglob("*") if p.is_file()))
+        try:
+            marker = json.loads((path / COMPLETE_FILE).read_text())
+            return (isinstance(marker, dict) and marker.get("step") == step
+                    and marker.get("files") == self._resume_files(path))
+        except (FileNotFoundError, ValueError):
+            return False
 
     def checkpoints(self) -> list[tuple[int, Path]]:
         """Committed checkpoints, oldest first."""
-        return sorted((self._checkpoint_step(path), path) for path in self.model_dir.iterdir()
-                      if self._checkpoint_step(path) is not None and self.is_complete(path))
+        return sorted((self._checkpoint_step(path), path) for path in self.model_dir.iterdir() if self.is_complete(path))
 
     def checkpoint(self) -> None:
         """Save and commit the state after optimizer step ``self.step``."""
         directory = self.checkpoint_dir(self.step)
-        if self.is_main_process:
-            # Clear failed writes first; committed checkpoints stay until the new one is committed.
-            for path in list(self.model_dir.iterdir()):
-                if self._checkpoint_step(path) is not None and (path == directory or not self.is_complete(path)):
-                    shutil.rmtree(path)
+        if self.is_main_process and directory.exists():
+            if self.is_complete(directory):
+                raise FileExistsError(f"Already committed: {directory}")
+            # Preserve a failed attempt. Never sweep unrelated or protected checkpoints.
+            directory.rename(directory.with_name(f".{directory.name}.incomplete-{time.time_ns()}"))
         release_memory()
         self.accelerator.wait_for_everyone()
         self.save_payload(directory)
-        state = self.rank_state()
-        if state is not None:
-            directory.mkdir(parents=True, exist_ok=True)
-            torch.save(state, directory / f"rank_{self.rank}.pt")
+        if self.save_sampler:
+            torch.save({"sampler": self.sampler.state_dict()}, directory / f"rank_{self.rank}.pt")
         self.accelerator.wait_for_everyone()
         if self.is_main_process:
-            files = [p for p in directory.rglob("*") if p.is_file()]
-            for path in files:
-                with path.open("rb") as stream:
-                    os.fsync(stream.fileno())
-            if not files or any(p.stat().st_size == 0 for p in files):
-                raise RuntimeError(f"Empty checkpoint payload: {directory}")
-            pending = directory / (self.complete_marker + ".tmp")
-            pending.write_text(json.dumps({"step": self.step}) + "\n")
-            os.replace(pending, directory / self.complete_marker)
+            commit_checkpoint(directory, self.step, self._resume_files(directory))
             self.prune()
         self.accelerator.wait_for_everyone()
 
@@ -495,9 +499,9 @@ class Trainer:
             raise ValueError(f"Cannot resume an uncommitted checkpoint: {checkpoint}")
         self.check_checkpoint(checkpoint)
         self.load_payload(checkpoint)
-        rank_file = checkpoint / f"rank_{self.rank}.pt"
-        if rank_file.exists():
-            self.load_rank_state(torch.load(rank_file, map_location="cpu", weights_only=False))
+        if self.save_sampler:
+            state = torch.load(checkpoint / f"rank_{self.rank}.pt", map_location="cpu", weights_only=False)
+            self.sampler.load_state_dict(state["sampler"])
         self._batches = None
         if self.is_main_process:
             self.logger.info("Resumed %s at step %d", checkpoint, self.step)

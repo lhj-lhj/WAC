@@ -1,12 +1,12 @@
-"""Policy-rollout data of adaptation and RL: rollout rows, real transitions and their index streams.
+"""Policy-rollout data of adaptation: rollout rows, real transitions and their index streams.
 
-Regression suite of ``wac.dataloader.rollout_*`` and ``rollouts``. Synthetic DexJoCo and RoboTwin
+Regression suite for the Stage2 readers. Synthetic DexJoCo and RoboTwin
 rollout collections (``data_fixtures.build_*_rollouts``) are read next to the expert fixtures of
 the pretraining suites through ``real_sources``; rows and sampled index streams are compared with
 ``data_goldens.ROLLOUTS``.
 
 Not covered: real collections and their videos, and the world/value relabelling of
-``wac.train.adaptation.world_value``.
+``wac.dataloader.rollouts``.
 """
 import json
 from pathlib import Path
@@ -19,10 +19,9 @@ import torch
 import data_fixtures as fx
 from data_goldens import ROLLOUTS as GOLDEN
 from wac.dataloader.base import FeatureNormalizer
-from wac.dataloader.paired import check_pair_observations
-from wac.dataloader.rollout_dexjoco import DexJoCoRolloutDataset
-from wac.dataloader.rollouts import BalancedFrames, PairedFrames, RealTransitions, TaskBalancedFrames, real_sources
-from wac.dataloader.task_selection import TaskSelection
+from data_fixtures import check_pair_observations
+from wac.dataloader.dexjoco import DexJoCoRolloutDataset
+from wac.dataloader.rollouts import RealTransitions, real_sources, WorldValuePairedFrames, TaskSelection
 
 ROBOTWIN_TASKS = ("task_00", "task_03")
 # name -> (source, episode, frame); source 0 is the expert dataset, 1 the rollouts.
@@ -40,13 +39,9 @@ ROBOTWIN_FRAMES = {
 # Current frames of real transitions (a failed rollout's last frame is an endpoint only).
 TRANSITIONS = ("expert/middle", "expert/last", "success/tail", "success/last", "failure/start", "failure/before_last",
                "bimanual_failure/middle")
-STREAMS = {  # name -> (sampler, settings, rows per draw)
-    "balanced/seed42/rank0": (BalancedFrames, dict(seed=42, rank=0, world_size=8, terminal_fraction=0.02), 32),
-    "balanced/seed7/rank3": (BalancedFrames, dict(seed=7, rank=3, world_size=8, terminal_fraction=0.25), 32),
-    "paired/seed42/rank0": (PairedFrames, dict(seed=42, rank=0, world_size=8, terminal_fraction=0.02), 16),
-    "paired/seed7/rank3": (PairedFrames, dict(seed=7, rank=3, world_size=8, terminal_fraction=0.25), 16),
-    "tasks/seed42/rank0": (TaskBalancedFrames, dict(seed=42, rank=0, world_size=8, tasks=fx.DEXJOCO_TASKS), 32),
-    "tasks/seed7/rank3": (TaskBalancedFrames, dict(seed=7, rank=3, world_size=8, tasks=fx.DEXJOCO_TASKS), 32),
+STREAMS = {
+    f"pairs{count}/seed{seed}/rank{rank}": (dict(seed=seed, rank=rank, world_size=8), count)
+    for count in (16, 24) for seed, rank in ((42, 0), (7, 3), (14, 6))
 }
 DRAWS = 4
 
@@ -97,8 +92,8 @@ def transition(bench, variant: str, name: str, *, pair: bool = False):
 
 
 def draws(bench, name: str) -> list[str]:
-    sampler_class, settings, count = STREAMS[name]
-    sampler = sampler_class(bench.transitions["labels"], **settings)
+    settings, count = STREAMS[name]
+    sampler = WorldValuePairedFrames(bench.transitions["labels"], **settings)
     return [fx.block_digest(sampler.sample_indices(count).tolist()) for _ in range(DRAWS)]
 
 
@@ -126,9 +121,7 @@ def collect(bench) -> dict:
 
 @pytest.fixture(scope="module")
 def bench(tmp_path_factory):
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("DEXRSI_LANGUAGE_CACHE_ROOT", raising=False)
-        yield make_bench(tmp_path_factory.mktemp("rollouts"))
+    return make_bench(tmp_path_factory.mktemp("rollouts"))
 
 
 @pytest.fixture(scope="module")
@@ -166,7 +159,7 @@ def test_dexjoco_rollout_row_follows_the_expert_layout_with_recorded_outcomes(be
     bimanual = task.startswith("bimanual_")
     last = length - 1
     endpoint = min(frame + 16, last)
-    steps = frame + np.arange(16)
+    steps = frame + np.arange(30)
     state = fx.pattern((length, 46 if bimanual else 23), episode + 2000)
     action = fx.pattern((last, 44 if bimanual else 22), episode + 3000)        # one command per transition
     if bimanual:
@@ -191,7 +184,7 @@ def test_dexjoco_rollout_row_follows_the_expert_layout_with_recorded_outcomes(be
         action_loss_mask=torch.tensor(0.0), cont_loss_mask=torch.tensor(1.0), is_play=torch.tensor(False),
         reward_target=torch.tensor([float(success and frame == last)]),
         cont=torch.tensor([float(not (success and frame == last))]),
-        chunk_horizon=torch.tensor(16), world_horizon=torch.tensor(16),
+        chunk_horizon=torch.tensor(30), world_horizon=torch.tensor(16),
         task_id=torch.tensor(fx.DEXJOCO_NINE_TASKS.index(task)), episode_id=torch.tensor(episode),
         frame_index=torch.tensor(frame)))
     assert len(row) == 21
@@ -211,7 +204,7 @@ def test_robotwin_frame_row_follows_the_alignment_contract(bench, name):
         targets, seed, valid_tokens = states[1:], episode + 7, 30 + episode % 5
     last = length - 1
     endpoint = min(frame + 16, last)
-    steps = frame + np.arange(16)
+    steps = frame + np.arange(30)
     state = fx.zscore(states, fx.moments(14, 3, zero_std_at=6))
     action = fx.zscore(targets, fx.moments(14, 4))
     images = fx.latents(length, 288, seed)
@@ -221,14 +214,14 @@ def test_robotwin_frame_row_follows_the_alignment_contract(bench, name):
         current_latents=images[frame], future_latents=images[endpoint],
         state=torch.from_numpy(state[frame]), future_state=torch.from_numpy(state[endpoint]),
         action=torch.from_numpy(action[np.minimum(steps, last - 1)]), action_valid_mask=torch.from_numpy(steps < last),
-        action_imitation_mask=torch.full((16,), not source, dtype=torch.bool),
+        action_imitation_mask=(torch.arange(30) < max(16, last - frame)) & (source == 0),
         state_dim_mask=torch.ones(14, dtype=torch.bool), action_dim_mask=torch.ones(14, dtype=torch.bool),
         image_token_mask=torch.ones(288, dtype=torch.bool),
         action_loss_mask=torch.tensor(float(not source)), cont_loss_mask=torch.tensor(1.0),
         is_play=torch.tensor(bool(source)),
         reward_target=torch.tensor([float(success and frame == last)]),
         cont=torch.tensor([float(not (success and frame == last))]),
-        chunk_horizon=torch.tensor(16), world_horizon=torch.tensor(16), task_id=torch.tensor(tasks.index(task)),
+        chunk_horizon=torch.tensor(30), world_horizon=torch.tensor(16), task_id=torch.tensor(tasks.index(task)),
         episode_id=torch.tensor(episode), frame_index=torch.tensor(frame)))
 
 
@@ -271,8 +264,8 @@ def test_task_selection_keeps_original_rows_and_task_ids(bench):
 
 @pytest.mark.parametrize("name", STREAMS)
 def test_stream_restores_from_its_state(bench, name):
-    sampler_class, settings, count = STREAMS[name]
-    sampler = sampler_class(bench.transitions["labels"], **settings)
+    settings, count = STREAMS[name]
+    sampler = WorldValuePairedFrames(bench.transitions["labels"], **settings)
     sampler.sample_indices(count)
     state = sampler.state_dict()
     expected = [sampler.sample_indices(count).tolist() for _ in range(2)]

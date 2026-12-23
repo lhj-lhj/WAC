@@ -23,27 +23,16 @@ import data_fixtures as fx
 from data_goldens import ROBOTWIN as GOLDEN
 from wac.dataloader import build_dataset
 from wac.dataloader.base import FeatureNormalizer
-from wac.dataloader.paired import PairIndex, check_pair_observations, validate_pairs
+from data_fixtures import check_pair_observations
+from wac.dataloader.paired import PairIndex, validate_pairs
 
-LOSSES = dict(image_loss=0.5, action_loss=1.0, future_state_loss=0.4, reward_loss=0.1, cont_loss=0.1,
-              value_loss=0.1, q_loss=0.0)
 DATA = dict(terminal_fraction=0.02, context_tokens=128)
 OPTIMIZATION = dict(seed=42, gpus=list(range(8)), microbatch=48, global_batch=384)
 
 
-def variant(*, smoothing: bool, aggregation: str = "frame") -> dict:
-    reward = dict(mode="linear_mse", smoothing=fx.GAUSSIAN) if smoothing else dict(mode="bce")
-    return dict(data=DATA, optimization=OPTIMIZATION, objectives=dict(
-        loss_weights=LOSSES, td=dict(mode="reward_bootstrap", discount_per_pair=.98),
-        reward=dict(reward, aggregation=aggregation)))
-
-
-VARIANTS = {
-    "labels": variant(smoothing=False),
-    "gaussian": variant(smoothing=True),
-    "chunk": variant(smoothing=True, aggregation="endpoint_chunk_sum"),      # the production Stage1 setting
-}
-# name -> (episode, anchor frame). Episode 0 has 40 frames: 23 is the last anchor with a 16-step chunk.
+SETTINGS = dict(data=DATA, optimization=OPTIMIZATION)
+VARIANTS = ("labels", "gaussian")
+# name -> (episode, anchor frame). Episode 0 has 40 frames: 23 is the last anchor with a full 16-step world target.
 FRAMES = {
     "long/start": (0, 0), "long/middle": (0, 20), "long/last_full_chunk": (0, 23), "long/tail": (0, 30),
     "long/last": (0, 39), "short/start": (1, 0), "short/last": (1, 16),
@@ -64,7 +53,7 @@ def stream_steps(sampler) -> list[int]:
 
 
 def make_bench(root: Path) -> fx.Bench:
-    return fx.Bench(fx.build_robotwin(root), "robotwin.json", VARIANTS)
+    return fx.Bench(fx.build_robotwin(root), "robotwin.json", SETTINGS)
 
 
 def read_row(bench: fx.Bench, case: str) -> dict:
@@ -79,14 +68,12 @@ def collect(bench: fx.Bench) -> dict:
         schemas={name: fx.row_schema(read_row(bench, case)) for name, case in first.items()},
         rows={case: fx.row_summary(read_row(bench, case)) for case in ROW_CASES},
         streams={name: fx.stream_summary(sampler, stream_steps(sampler))
-                 for name, settings in STREAMS.items() for sampler in [bench.sampler("chunk", **settings)]})
+                 for name, settings in STREAMS.items() for sampler in [bench.sampler("gaussian", **settings)]})
 
 
 @pytest.fixture(scope="module")
 def bench(tmp_path_factory):
-    with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("DEXRSI_LANGUAGE_CACHE_ROOT", raising=False)
-        yield make_bench(tmp_path_factory.mktemp("robotwin"))
+    return make_bench(tmp_path_factory.mktemp("robotwin"))
 
 
 # ------------------------------------------------------------------------------------------ goldens
@@ -99,7 +86,7 @@ def test_row_is_unchanged(bench, case):
 
 @pytest.mark.parametrize("name", STREAMS)
 def test_stream_is_unchanged(bench, name):
-    sampler = bench.sampler("chunk", **STREAMS[name])
+    sampler = bench.sampler("gaussian", **STREAMS[name])
     assert fx.stream_summary(sampler, stream_steps(sampler)) == GOLDEN["streams"][name]
 
 
@@ -112,7 +99,7 @@ def test_goldens_cover_exactly_these_cases():
 @pytest.mark.parametrize("name", STREAMS)
 def test_stream_resumes_at_any_step_and_draws_tasks_uniformly(bench, name):
     settings = STREAMS[name]
-    sampler, dataset = bench.sampler("chunk", **settings), bench.dataset("chunk")
+    sampler, dataset = bench.sampler("gaussian", **settings), bench.dataset("gaussian")
     epoch = sampler.blocks_per_epoch
     assert epoch == math.ceil(fx.ROBOTWIN_FRAMES / settings["global_batch"])
     full = list(itertools.islice(sampler.stream(0), 8))
@@ -140,7 +127,7 @@ def expected_observation(fixture, episode: int, frame: int) -> dict:
     length = fixture.rows[episode]["length"]
     last = length - 1
     endpoint = min(frame + 16, last)
-    steps = frame + np.arange(16)
+    steps = frame + np.arange(30)
     qpos = fx.pattern((length, 14), episode + 7)
     state = fx.zscore(qpos, fx.moments(14, 3, zero_std_at=6))
     action = fx.zscore(qpos, fx.moments(14, 4))            # the same joints under the action statistics
@@ -154,11 +141,11 @@ def expected_observation(fixture, episode: int, frame: int) -> dict:
         # action k is the joint position observed at frame + k + 1 (the next waypoint), clamped to the
         # last observation; steps without an observed successor are invalid.
         action=torch.from_numpy(action[np.minimum(steps + 1, last)]), action_valid_mask=torch.from_numpy(steps < last),
-        action_imitation_mask=torch.ones(16, dtype=torch.bool),
+        action_imitation_mask=torch.arange(30) < max(16, last - frame),
         state_dim_mask=torch.ones(14, dtype=torch.bool), action_dim_mask=torch.ones(14, dtype=torch.bool),
         image_token_mask=torch.ones(288, dtype=torch.bool),
         action_loss_mask=torch.tensor(1.0), cont_loss_mask=torch.tensor(1.0), is_play=torch.tensor(False),
-        chunk_horizon=torch.tensor(16), world_horizon=torch.tensor(16),
+        chunk_horizon=torch.tensor(30), world_horizon=torch.tensor(16),
         task_id=torch.tensor(tasks.index(fixture.rows[episode]["task"])),
         episode_id=torch.tensor(episode), frame_index=torch.tensor(frame),
         # every demonstration succeeds at its last observation
@@ -186,17 +173,12 @@ def test_pair_follows_the_alignment_and_reward_contract(bench, name, frame):
                               episode_success=torch.tensor(True), current_loss_mask=torch.tensor(True)))
         if name == "gaussian":
             assert float(row["reward_target"]) == pytest.approx(fx.gaussian_reward(current, length), abs=1e-7)
-        if name == "chunk":
-            # The anchor sums the rewards of its own preceding chunk; the successor those of the
-            # transition anchor -> endpoint, which is shorter than 16 at the episode end.
-            window = min(16, index) if is_anchor else endpoint - index
-            assert int(row["reward_window"]) == window
-            assert float(row["reward_target"]) == pytest.approx(fx.chunk_reward(current, length, window), abs=1e-7)
-            assert float(row["reward_frame_target"]) == pytest.approx(fx.gaussian_reward(current, length), abs=1e-7)
+        assert int(row["steps_to_endpoint"]) == min(16, length - 1 - current)
+        assert int(row["steps_to_completion"]) == length - 1 - current
 
 
 def test_index_follows_the_manifest(bench):
-    dataset = bench.dataset("chunk")
+    dataset = bench.dataset("gaussian")
     assert (len(dataset.records), len(dataset)) == (fx.ROBOTWIN_EPISODES, fx.ROBOTWIN_FRAMES)
     assert dataset.episode_starts[:3].tolist() == [0, 40, 57] and int(dataset.episode_stops[-1]) == fx.ROBOTWIN_FRAMES
     assert dataset.image_profile == "g3" and dataset.cache_dir == bench.fixture.cache.resolve()
@@ -206,13 +188,14 @@ def test_index_follows_the_manifest(bench):
 
 
 def test_normalization_stats_rebuild_the_normalizer(bench):
-    entry = bench.dataset("chunk").normalization_stats["default"]
+    entry = bench.dataset("gaussian").normalization_stats["default"]
     assert entry == dict(method="zscore", epsilon=1e-8, clip=5.0, stats=fx.robotwin_stats())
     rebuilt = FeatureNormalizer.from_payload(json.loads(json.dumps(entry)))
     qpos = fx.pattern((40, 14), 7)
-    row = bench.dataset("chunk")[PairIndex(bench.index(0, 20), False)]
+    row = bench.dataset("gaussian")[PairIndex(bench.index(0, 20), False)]
     assert torch.equal(row["state"], torch.from_numpy(rebuilt.normalize_state(qpos[20])))
-    assert torch.equal(row["action"], torch.from_numpy(rebuilt.normalize_action(qpos[21:37])))
+    waypoints = qpos[np.minimum(np.arange(21, 51), len(qpos) - 1)]
+    assert torch.equal(row["action"], torch.from_numpy(rebuilt.normalize_action(waypoints)))
 
 
 # ------------------------------------------------------------------------------------------ malformed inputs
@@ -248,7 +231,7 @@ def test_malformed_index_is_rejected(bench, tmp_path, case):
     source = clone_dataset(bench.fixture, tmp_path / "dataset")
     fx.edit_json(source.dataset / "meta/manifest.json", change)
     with pytest.raises(ValueError, match=message):
-        build_dataset(fx.train_config("robotwin.json", source, **VARIANTS["chunk"]))
+        build_dataset(fx.train_config("robotwin.json", source, **SETTINGS))
 
 
 @pytest.mark.parametrize("case", STATS_ERRORS)
@@ -257,11 +240,11 @@ def test_malformed_statistics_are_rejected(bench, tmp_path, case):
     source = clone_dataset(bench.fixture, tmp_path / "dataset")
     fx.edit_json(source.dataset / "meta/stats.json", change)
     with pytest.raises(ValueError, match=message):
-        build_dataset(fx.train_config("robotwin.json", source, **VARIANTS["chunk"]))
+        build_dataset(fx.train_config("robotwin.json", source, **SETTINGS))
 
 
 def test_index_types_bounds_and_episode_files(bench, tmp_path):
-    dataset = bench.dataset("chunk")
+    dataset = bench.dataset("gaussian")
     with pytest.raises(ValueError, match="[Pp]aired"):
         dataset[0]
     for index in (-1, fx.ROBOTWIN_FRAMES):
@@ -276,7 +259,7 @@ def test_index_types_bounds_and_episode_files(bench, tmp_path):
             (cache / kind).mkdir(parents=True)
             (cache / f"{kind}/episode_000001.pt").symlink_to(bench.fixture.cache / f"{kind}/episode_000001.pt")
         source = SimpleNamespace(dataset=bench.fixture.dataset, cache=cache)
-        return build_dataset(fx.train_config("robotwin.json", source, **VARIANTS["chunk"]))
+        return build_dataset(fx.train_config("robotwin.json", source, **SETTINGS))
     index = PairIndex(bench.index(1, 0), False)
     with pytest.raises(FileNotFoundError, match="images/episode_000001.pt"):
         linked("no_images", ["text"])[index]
@@ -288,7 +271,7 @@ def test_index_types_bounds_and_episode_files(bench, tmp_path):
     fx.write_latents(wrong, 1, fx.latents(17, 768, 1))                           # latents of another image profile
     source = SimpleNamespace(dataset=bench.fixture.dataset, cache=wrong)
     with pytest.raises(ValueError, match=r"expected bfloat16 \[17, 288, 128\] for profile g3"):
-        build_dataset(fx.train_config("robotwin.json", source, **VARIANTS["chunk"]))[index]
+        build_dataset(fx.train_config("robotwin.json", source, **SETTINGS))[index]
 
     # joint files of the wrong shape
     source = clone_dataset(bench.fixture, tmp_path / "dataset")
@@ -296,4 +279,4 @@ def test_index_types_bounds_and_episode_files(bench, tmp_path):
     np.save(joints, fx.pattern((16, 14), 1))
     fx.edit_json(source.dataset / "meta/manifest.json", lambda m: m["episodes"][1].update(qpos_path=str(joints)))
     with pytest.raises(ValueError, match=r"expected \[17, 14\], got \[16, 14\]"):
-        build_dataset(fx.train_config("robotwin.json", source, **VARIANTS["chunk"]))[index]
+        build_dataset(fx.train_config("robotwin.json", source, **SETTINGS))[index]
