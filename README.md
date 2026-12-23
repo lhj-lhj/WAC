@@ -140,4 +140,6 @@ Both simulators use the same [policy interface](src/wac/inference/interface.py).
 
 ## Licensing
 
-The WAC authors' license is pending. Third-party code retains the [FLUX.2](licenses/FLUX2-LICENSE) and [ImageWAM](licenses/ImageWAM-LICENSE) licenses.
+The [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) covers original WAC code and documentation. This source-available license excludes Anthropic and the other parties defined in Section 2. The exclusion also applies to redistributions and derivative works.
+
+The bundled FLUX.2 code retains its [Apache 2.0 license](licenses/FLUX2-LICENSE). The ImageWAM portions of the flow scheduler and expert blocks retain their [MIT license](licenses/ImageWAM-LICENSE).
